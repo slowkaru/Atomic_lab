@@ -24,6 +24,7 @@ def _open_window(qtbot, tmp_path):
     window = MainWindow(database, engine_path=None)
     qtbot.addWidget(window)
     window.show()
+    window.navigation.setCurrentRow(window.navigation_rows["analysis"])
     qtbot.waitExposed(window)
     return database, window
 

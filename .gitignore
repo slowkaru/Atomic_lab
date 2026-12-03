@@ -19,6 +19,13 @@ __pycache__/
 /Atomic Lab Test/
 /AtomicLab.exe*
 *.log
+*.pyz
+*.toc
+xref-*.html
+warn-*.txt
+
+# Build archives (kept outside the source repository by convention)
+AtomicLab-Build-Archives/
 
 # Local credentials and configuration
 .env

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 import chess
@@ -279,3 +280,99 @@ def factual_summary(assessment: MoveAssessment) -> str:
         )
     lines.append("AI explanation was not generated; configure a provider for coached interpretation.")
     return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
+# Opponent threat detection (used by Training to explain *why* a move was bad)
+# --------------------------------------------------------------------------- #
+
+# Higher rank == more dangerous. Only ranks >= 1 are considered "threats"; a
+# quiet move is never drawn as a threat.
+THREAT_RANK_MATE = 3
+THREAT_RANK_CHECK = 2
+THREAT_RANK_CAPTURE = 1
+THREAT_RANK_QUIET = 0
+
+
+@dataclass(frozen=True)
+class ThreatMove:
+    """The opponent's most dangerous reply to the played move."""
+
+    uci: str
+    rank: int
+    reason: str  # "mate" | "check" | "capture"
+
+
+def _rank_opponent_reply(
+    board: chess.variant.AtomicBoard,
+    move: chess.Move,
+    opponent: chess.Color,
+) -> ThreatMove:
+    """Rank a legal opponent move using real Atomic Chess rules only.
+
+    An immediate win (king explosion or checkmate) outranks a check, which
+    outranks a capture. Explosions are detected through the Atomic board's own
+    outcome, never through Standard Chess assumptions.
+    """
+    probe = board.copy(stack=False)
+    probe.push(move)
+    outcome = probe.outcome(claim_draw=False)
+    if outcome is not None and outcome.winner is not None:
+        if outcome.winner == opponent:
+            return ThreatMove(move.uci(), THREAT_RANK_MATE, "mate")
+        # The opponent's own move ends the game against them (e.g. self-explosion).
+        return ThreatMove(move.uci(), THREAT_RANK_QUIET, "quiet")
+    if probe.is_check():
+        return ThreatMove(move.uci(), THREAT_RANK_CHECK, "check")
+    if board.is_capture(move):
+        return ThreatMove(move.uci(), THREAT_RANK_CAPTURE, "capture")
+    return ThreatMove(move.uci(), THREAT_RANK_QUIET, "quiet")
+
+
+def detect_opponent_threat(
+    analysis: PositionAnalysis,
+    *,
+    excluded: Iterable[str] = (),
+) -> ThreatMove | None:
+    """Return the opponent's most dangerous *tactical* reply, or ``None``.
+
+    Only the engine's own candidate moves (the first move of each MultiPV line)
+    are considered, so a threat is never invented: if the engine returned no
+    usable analysis, or none of its candidates is tactical, the result is
+    ``None`` and the caller must show feedback without an arrow.
+
+    ``excluded`` lets the caller hide the move the learner just played and the
+    puzzle solution so neither is ever drawn as the opponent's threat.
+    """
+    if not analysis.variations:
+        return None
+    try:
+        board = board_from_fen(analysis.fen)
+    except ValueError:
+        return None
+    if board.is_game_over():
+        return None
+    opponent = board.turn
+    excluded_uci = {uci for uci in excluded if uci}
+
+    best: ThreatMove | None = None
+    # Iterate in engine strength order (best MultiPV first) so ties keep the
+    # engine's preferred move.
+    for variation in sorted(analysis.variations, key=lambda line: line.multipv):
+        if not variation.pv:
+            continue
+        uci = variation.pv[0]
+        if uci in excluded_uci:
+            continue
+        try:
+            move = chess.Move.from_uci(uci)
+        except ValueError:
+            continue
+        if move not in board.legal_moves:
+            continue
+        candidate = _rank_opponent_reply(board, move, opponent)
+        if candidate.rank == THREAT_RANK_QUIET:
+            continue
+        if best is None or candidate.rank > best.rank:
+            best = candidate
+    return best

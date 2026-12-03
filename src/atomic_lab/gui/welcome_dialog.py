@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QScrollArea,
     QTextBrowser,
@@ -24,6 +25,12 @@ from atomic_lab.storage.database import Database
 from atomic_lab.storage.repositories import SettingsRepository
 
 WELCOME_ACKNOWLEDGED_KEY = "welcome.acknowledged"
+
+# Local profile settings. Persisted through SettingsRepository (the existing
+# SQLite-backed key/value store) so no extra database or account is required.
+DISPLAY_NAME_KEY = "profile.display_name"
+PROFILE_SETUP_KEY = "profile.setup_completed"
+LAUNCH_COUNT_KEY = "profile.launch_count"
 
 _LOGO_SVG = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="44" height="44">
   <circle cx="32" cy="32" r="29" fill="#10131a" stroke="#3d83c5" stroke-width="2.5"/>
@@ -398,3 +405,245 @@ def ensure_welcome_acknowledged(database: Database, parent: QWidget | None = Non
         repo.set(WELCOME_ACKNOWLEDGED_KEY, True)
         return True
     return False
+
+
+class NameSetupDialog(QDialog):
+    """Polished first-run dialog that asks the user what to call them.
+
+    Uses the same dark visual language as the Home dashboard. Purely local:
+    it needs no internet connection and no account registration.
+    """
+
+    def __init__(self, parent: QWidget | None = None, *, initial_name: str = "") -> None:
+        super().__init__(parent)
+        self._fade_anim: QPropertyAnimation | None = None
+        self.setObjectName("NameSetupDialog")
+        self.setWindowTitle("Welcome to Atomic Lab")
+        self.setModal(True)
+        self.setStyleSheet(
+            DARK_STYLESHEET
+            + """
+            QDialog#NameSetupDialog {
+                background: #171a21;
+                color: #e6eaf0;
+            }
+            QFrame#NameSetupCard {
+                background: #10131a;
+                border: 1px solid #344054;
+                border-radius: 12px;
+            }
+            QLabel#NameSetupTitle {
+                font-size: 22px;
+                font-weight: 750;
+                color: #f3f4fa;
+            }
+            QLabel#NameSetupSubtitle {
+                font-size: 13px;
+                font-weight: 600;
+                color: #39c5bb;
+                letter-spacing: 0.4px;
+            }
+            QLabel#NameSetupBody {
+                font-size: 12px;
+                color: #a3abc0;
+            }
+            QLabel#NameSetupError {
+                font-size: 12px;
+                color: #ff6b6b;
+            }
+            QLineEdit#NameSetupInput {
+                background: #0d101a;
+                border: 1px solid #3d83c5;
+                border-radius: 8px;
+                padding: 10px 12px;
+                color: #f3f4fa;
+                font-size: 14px;
+                min-height: 22px;
+            }
+            QLineEdit#NameSetupInput:focus {
+                border: 1px solid #39c5bb;
+            }
+            QPushButton#WelcomePrimary {
+                background: #285a8c;
+                border: 1px solid #3d83c5;
+                border-radius: 8px;
+                color: #ffffff;
+                font-weight: 700;
+                padding: 10px 26px;
+            }
+            QPushButton#WelcomePrimary:hover {
+                background: #336ea8;
+            }
+            """
+        )
+        self._apply_responsive_geometry()
+        self._build_ui(initial_name)
+
+    def _apply_responsive_geometry(self) -> None:
+        target_w, target_h = 520, 360
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            width = min(target_w, max(420, avail.width() - 48))
+            height = min(target_h, max(320, avail.height() - 48))
+            self.resize(width, height)
+            self.move(
+                avail.x() + (avail.width() - width) // 2,
+                avail.y() + (avail.height() - height) // 2,
+            )
+        else:
+            self.resize(target_w, target_h)
+        self.setMinimumSize(420, 320)
+
+    def _build_ui(self, initial_name: str) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(22, 20, 22, 20)
+        outer.setSpacing(14)
+
+        card = QFrame()
+        card.setObjectName("NameSetupCard")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(22, 20, 22, 20)
+        card_layout.setSpacing(12)
+
+        header_row = QHBoxLayout()
+        header_row.setSpacing(14)
+        logo = QSvgWidget()
+        logo.load(QByteArray(_LOGO_SVG))
+        logo.setFixedSize(46, 46)
+        header_row.addWidget(logo, 0, Qt.AlignmentFlag.AlignTop)
+
+        header_text = QVBoxLayout()
+        header_text.setSpacing(2)
+        title = QLabel("Welcome to Atomic Lab")
+        title.setObjectName("NameSetupTitle")
+        subtitle = QLabel("What should we call you?")
+        subtitle.setObjectName("NameSetupSubtitle")
+        header_text.addWidget(title)
+        header_text.addWidget(subtitle)
+        header_row.addLayout(header_text, 1)
+        card_layout.addLayout(header_row)
+
+        body = QLabel(
+            "This name is only used for your welcome message and is stored on this computer. "
+            "No account or internet connection is required."
+        )
+        body.setObjectName("NameSetupBody")
+        body.setWordWrap(True)
+        card_layout.addWidget(body)
+
+        self.name_input = QLineEdit()
+        self.name_input.setObjectName("NameSetupInput")
+        self.name_input.setMaxLength(48)
+        self.name_input.setPlaceholderText("e.g. Kero")
+        self.name_input.setText(initial_name)
+        card_layout.addWidget(self.name_input)
+
+        self.error_label = QLabel("")
+        self.error_label.setObjectName("NameSetupError")
+        self.error_label.setWordWrap(True)
+        card_layout.addWidget(self.error_label)
+
+        button_row = QHBoxLayout()
+        button_row.addStretch(1)
+        self.continue_button = QPushButton("Continue")
+        self.continue_button.setObjectName("WelcomePrimary")
+        self.continue_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.continue_button.clicked.connect(self._on_continue)
+        button_row.addWidget(self.continue_button)
+        card_layout.addLayout(button_row)
+
+        outer.addWidget(card, 1)
+
+        self.name_input.returnPressed.connect(self._on_continue)
+        self.name_input.textChanged.connect(lambda _text: self.error_label.setText(""))
+        self.name_input.setFocus()
+
+    def display_name(self) -> str:
+        """Return the trimmed display name (may be empty if the user typed none)."""
+        return self.name_input.text().strip()
+
+    def _on_continue(self) -> None:
+        if not self.display_name():
+            self.error_label.setText("Please enter a name so we know what to call you.")
+            self.name_input.setFocus()
+            return
+        self.accept()
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().showEvent(event)
+        if self._fade_anim is None:
+            self.setWindowOpacity(0.0)
+            anim = QPropertyAnimation(self, b"windowOpacity", self)
+            anim.setDuration(180)
+            anim.setStartValue(0.0)
+            anim.setEndValue(1.0)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._fade_anim = anim
+            anim.start()
+
+
+def get_display_name(database: Database) -> str:
+    """Return the locally saved display name, or an empty string if unset/corrupt."""
+    try:
+        value = SettingsRepository(database).get(DISPLAY_NAME_KEY, "")
+    except Exception:
+        return ""
+    return str(value or "").strip()
+
+
+def is_profile_set_up(database: Database) -> bool:
+    """True when setup finished *and* a non-empty name is stored."""
+    try:
+        completed = SettingsRepository(database).get(PROFILE_SETUP_KEY, False) is True
+    except Exception:
+        return False
+    return completed and bool(get_display_name(database))
+
+
+def save_display_name(database: Database, name: str) -> str:
+    """Validate and persist a display name, marking profile setup complete."""
+    clean = str(name).strip()
+    if not clean:
+        raise ValueError("Display name must not be empty.")
+    repo = SettingsRepository(database)
+    repo.set(DISPLAY_NAME_KEY, clean)
+    repo.set(PROFILE_SETUP_KEY, True)
+    return clean
+
+
+def register_launch(database: Database) -> bool:
+    """Record an application launch.
+
+    Returns ``True`` only for the first ever launch so the greeting can be based
+    on launch history rather than page navigation. Safe against missing/corrupt
+    values (falls back to treating the launch as the first one).
+    """
+    repo = SettingsRepository(database)
+    try:
+        launches = repo.get_int(LAUNCH_COUNT_KEY, 0)
+    except Exception:
+        launches = 0
+    first_launch = launches <= 0
+    try:
+        repo.set(LAUNCH_COUNT_KEY, launches + 1)
+    except Exception:
+        pass
+    return first_launch
+
+
+def ensure_profile_setup(database: Database, parent: QWidget | None = None) -> str | None:
+    """Show the first-run name dialog when needed.
+
+    Returns the saved display name, or ``None`` if the user dismissed the dialog
+    without providing one. Existing users who already have a name are never asked.
+    """
+    if is_profile_set_up(database):
+        return get_display_name(database)
+    dialog = NameSetupDialog(parent=parent, initial_name=get_display_name(database))
+    if dialog.exec() == int(QDialog.DialogCode.Accepted):
+        try:
+            return save_display_name(database, dialog.display_name())
+        except ValueError:
+            return None
+    return None

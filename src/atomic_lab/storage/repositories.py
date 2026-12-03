@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from datetime import date, datetime, timezone
 
 from atomic_lab.storage.database import Database
 
@@ -45,6 +46,31 @@ class MoveAnalysisRecord:
 class CategoryCount:
     category: str
     count: int
+
+
+@dataclass(frozen=True)
+class RecentMistake:
+    """A stored mistake joined with its source game for dashboard listings."""
+
+    game_id: int
+    ply: int
+    position_fen: str
+    san: str
+    classification: str
+    eval_loss: int
+    played_at: str | None
+    opponent: str
+    opponent_elo: str | None
+    is_main_player: bool
+
+
+@dataclass(frozen=True)
+class PlayerRating:
+    """Latest stored rating for the configured player account."""
+
+    rating: int
+    source: str
+    sample: int
 
 
 @dataclass(frozen=True)
@@ -165,6 +191,20 @@ class QuizAttemptRecord:
     eval_loss: int = 0
     classification: str | None = None
     used_hint: bool = False
+
+
+def _display_date(date_played: object, played_at: object, created_at: object) -> str | None:
+    """Normalise the various stored date formats into a short display string."""
+    if date_played:
+        return str(date_played).replace(".", "-")
+    if played_at:
+        try:
+            return datetime.fromtimestamp(int(str(played_at)), tz=timezone.utc).strftime("%Y-%m-%d")
+        except (TypeError, ValueError, OSError):
+            pass
+    if created_at:
+        return str(created_at)[:10]
+    return None
 
 
 class GameRepository:
@@ -859,6 +899,55 @@ class MoveRepository:
         ).fetchall()
         return [MoveAnalysisRecord(**dict(row)) for row in rows]
 
+    def recent_mistakes(self, limit: int = 3) -> list[RecentMistake]:
+        """Return the most recently stored mistakes with their source-game context.
+
+        The opponent is derived from the ply parity (odd plies are White moves),
+        and the opponent rating is taken from the linked imported game when the
+        account/game metadata makes it available.
+        """
+        rows = self.database.connection.execute(
+            """
+            SELECT m.game_id, m.ply, m.position_fen, m.san, m.classification,
+                   m.eval_loss, m.is_main_player,
+                   g.white AS game_white, g.black AS game_black, g.created_at AS game_created_at,
+                   ig.white AS imported_white, ig.black AS imported_black,
+                   ig.white_elo, ig.black_elo, ig.date_played, ig.played_at
+            FROM move_analyses AS m
+            JOIN games AS g ON g.id = m.game_id
+            LEFT JOIN imported_games AS ig ON ig.analyzed_game_id = g.id
+            WHERE m.classification IN ('blunder', 'mistake', 'inaccuracy')
+            ORDER BY m.id DESC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
+        results: list[RecentMistake] = []
+        for row in rows:
+            ply = int(row["ply"])
+            white_moved = ply % 2 == 1
+            # Prefer the imported game's player names so the opponent label and
+            # its rating always come from the same, most accurate source.
+            white_name = row["imported_white"] or row["game_white"]
+            black_name = row["imported_black"] or row["game_black"]
+            opponent = str(black_name if white_moved else white_name)
+            elo = row["black_elo"] if white_moved else row["white_elo"]
+            results.append(
+                RecentMistake(
+                    game_id=int(row["game_id"]),
+                    ply=ply,
+                    position_fen=str(row["position_fen"]),
+                    san=str(row["san"] or ""),
+                    classification=str(row["classification"]),
+                    eval_loss=int(row["eval_loss"]),
+                    played_at=_display_date(row["date_played"], row["played_at"], row["game_created_at"]),
+                    opponent=opponent or ("Black" if white_moved else "White"),
+                    opponent_elo=str(elo) if elo else None,
+                    is_main_player=bool(row["is_main_player"]),
+                )
+            )
+        return results
+
 
 class StatisticsRepository:
     def __init__(self, database: Database) -> None:
@@ -921,6 +1010,122 @@ class StatisticsRepository:
             accuracy_trend=trend,
             improvement=improvement,
         )
+
+    def analyzed_game_count(self) -> int:
+        """Number of distinct games that have at least one stored move analysis."""
+        row = self.database.connection.execute(
+            "SELECT COUNT(DISTINCT game_id) FROM move_analyses"
+        ).fetchone()
+        return int(row[0])
+
+    def quiz_totals(self) -> tuple[int, int]:
+        """Return ``(attempts, correct)`` across all stored quiz attempts."""
+        row = self.database.connection.execute(
+            "SELECT COUNT(*), COALESCE(SUM(correct), 0) FROM quiz_attempts"
+        ).fetchone()
+        return int(row[0]), int(row[1])
+
+    def quiz_accuracy_history(self) -> tuple[AccuracyPoint, ...]:
+        """Daily accuracy derived from real quiz attempts."""
+        rows = self.database.connection.execute(
+            """
+            SELECT DATE(created_at) AS day, AVG(correct) * 100.0 AS accuracy
+            FROM quiz_attempts
+            GROUP BY DATE(created_at)
+            ORDER BY day ASC
+            """
+        ).fetchall()
+        return tuple(
+            AccuracyPoint(date=str(row["day"]), accuracy=round(float(row["accuracy"]), 2))
+            for row in rows
+        )
+
+    def classification_counts(self) -> dict[str, int]:
+        """Counts of stored blunders, mistakes and inaccuracies."""
+        counts = {"blunder": 0, "mistake": 0, "inaccuracy": 0}
+        rows = self.database.connection.execute(
+            """
+            SELECT classification, COUNT(*) AS amount
+            FROM move_analyses
+            WHERE classification IN ('blunder', 'mistake', 'inaccuracy')
+            GROUP BY classification
+            """
+        ).fetchall()
+        for row in rows:
+            key = str(row["classification"])
+            if key in counts:
+                counts[key] = int(row["amount"])
+        return counts
+
+    def activity_streak(self) -> int:
+        """Consecutive days (ending today or yesterday) with stored move analysis."""
+        rows = self.database.connection.execute(
+            "SELECT DISTINCT created_at FROM move_analyses ORDER BY created_at DESC"
+        ).fetchall()
+        days: set[date] = set()
+        for row in rows:
+            value = str(row["created_at"] or "")
+            try:
+                parsed = datetime.fromisoformat(value)
+            except ValueError:
+                continue
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            days.add(parsed.astimezone().date())
+        if not days:
+            return 0
+        today = datetime.now().astimezone().date()
+        cursor = today if today in days else date.fromordinal(today.toordinal() - 1)
+        if cursor not in days:
+            return 0
+        streak = 0
+        while cursor in days:
+            streak += 1
+            cursor = date.fromordinal(cursor.toordinal() - 1)
+        return streak
+
+    def player_rating(self) -> PlayerRating | None:
+        """Latest rating for the configured account from imported game metadata.
+
+        Ratings are only reported when the player has configured a Lichess or
+        Chess.com account and imported games carry an Elo header for that side.
+        """
+        names = sorted(SettingsRepository(self.database).main_account_names_lower())
+        if not names:
+            return None
+        placeholders = ", ".join("?" for _ in names)
+        rows = self.database.connection.execute(
+            f"""
+            SELECT LOWER(white) AS white, LOWER(black) AS black,
+                   white_elo, black_elo, source_kind
+            FROM imported_games
+            WHERE (LOWER(white) IN ({placeholders}) OR LOWER(black) IN ({placeholders}))
+              AND (white_elo IS NOT NULL OR black_elo IS NOT NULL)
+            ORDER BY COALESCE(played_at, 0) DESC, id DESC
+            """,
+            (*names, *names),
+        ).fetchall()
+        ratings: list[tuple[int, str]] = []
+        for row in rows:
+            is_white = str(row["white"] or "") in names
+            raw = row["white_elo"] if is_white else row["black_elo"]
+            try:
+                ratings.append((int(str(raw).strip()), _rating_source(str(row["source_kind"] or ""))))
+            except (TypeError, ValueError):
+                continue
+        if not ratings:
+            return None
+        rating, source = ratings[0]
+        return PlayerRating(rating=rating, source=source, sample=len(ratings))
+
+
+def _rating_source(source_kind: str) -> str:
+    lowered = source_kind.lower()
+    if "lichess" in lowered:
+        return "Lichess"
+    if "chesscom" in lowered or "chess.com" in lowered:
+        return "Chess.com"
+    return "Imported"
 
 
 class QuizRepository:

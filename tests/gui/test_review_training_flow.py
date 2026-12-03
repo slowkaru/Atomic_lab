@@ -142,7 +142,7 @@ def test_imported_game_opens_in_review_saves_both_players_and_feeds_training(qtb
         assert len(moves_repo.for_game(result.game_id)) == moves_count_before
 
         # Training Page integrates My mistakes vs Opponent mistakes vs All mistakes + return to Game Review
-        window.navigation.setCurrentRow(4)
+        window.navigation.setCurrentRow(window.navigation_rows["training"])
         training = window.training_page
 
         training.mistake_scope.setCurrentText("My mistakes")

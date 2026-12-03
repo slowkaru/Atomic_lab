@@ -140,7 +140,7 @@ class DeveloperContactsWidget(QWidget):
         lichess_row.setContentsMargins(0, 0, 0, 0)
         lichess_row.setSpacing(5)
         lichess_row.addWidget(_svg_label(_LICHESS_SVG, "Lichess profiles"))
-        lichess_links_html = " · ".join(
+        lichess_links_html = " / ".join(
             f"<a href='{url}' style='color:#7cb7f2; text-decoration:none;'>{name}</a>"
             for name, url in LICHESS_ACCOUNTS
         )

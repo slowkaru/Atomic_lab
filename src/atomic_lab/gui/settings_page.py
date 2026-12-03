@@ -38,6 +38,8 @@ from atomic_lab.storage.repositories import MoveRepository, SettingsRepository
 
 class SettingsPage(QWidget):
     settings_saved = Signal()
+    profile_saved = Signal(str)
+    performance_overlay_changed = Signal(bool)
 
     def __init__(
         self,
@@ -66,6 +68,25 @@ class SettingsPage(QWidget):
         title = QLabel("Settings")
         title.setObjectName("Title")
         root.addWidget(title)
+
+        profile_title = QLabel("Profile")
+        profile_title.setObjectName("SectionTitle")
+        root.addWidget(profile_title)
+        profile_description = QLabel("Choose the name shown on your Home dashboard.")
+        profile_description.setObjectName("Muted")
+        profile_description.setWordWrap(True)
+        root.addWidget(profile_description)
+        profile_row = QHBoxLayout()
+        self.display_name = QLineEdit()
+        self.display_name.setMaxLength(48)
+        self.display_name.setPlaceholderText("Display name")
+        self.save_profile_button = QPushButton("Save Changes")
+        profile_row.addWidget(self.display_name, 1)
+        profile_row.addWidget(self.save_profile_button)
+        root.addLayout(profile_row)
+        self.profile_status = QLabel("")
+        self.profile_status.setObjectName("Muted")
+        root.addWidget(self.profile_status)
 
         ai_title = QLabel("AI coach")
         ai_title.setObjectName("SectionTitle")
@@ -174,6 +195,11 @@ class SettingsPage(QWidget):
         self.show_legal_moves = QCheckBox("Show legal move hints")
         appearance_form.addRow(self.show_coordinates)
         appearance_form.addRow(self.show_legal_moves)
+        self.performance_overlay = QCheckBox("Developer Performance Overlay")
+        self.performance_overlay.setToolTip(
+            "Show an FPS / CPU / GPU readout in the corner. Disabled by default."
+        )
+        appearance_form.addRow(self.performance_overlay)
         root.addLayout(appearance_form)
 
         engine_title = QLabel("Engine defaults")
@@ -233,6 +259,8 @@ class SettingsPage(QWidget):
         ):
             getattr(self, attribute).textChanged.connect(self._color_edited)
         self.save_button.clicked.connect(self._save)
+        self.performance_overlay.toggled.connect(self._performance_overlay_toggled)
+        self.save_profile_button.clicked.connect(self._save_profile)
         self.delete_key_button.clicked.connect(self._delete_key)
         self.test_button.clicked.connect(self._test_provider)
 
@@ -281,6 +309,7 @@ class SettingsPage(QWidget):
             self.board_preset.setCurrentIndex(custom_index)
 
     def _load(self) -> None:
+        self.reload_profile()
         self.provider.setCurrentText(str(self.repository.get("ai.provider", "ollama")))
         self.model.setText(str(self.repository.get("ai.model", "")))
         self.endpoint.setText(str(self.repository.get("ai.endpoint", "")))
@@ -296,6 +325,27 @@ class SettingsPage(QWidget):
         self.chesscom_username.setText(chesscom_user)
         self._provider_changed()
         self._load_appearance()
+        self.performance_overlay.setChecked(
+            self.repository.get("dev.performance_overlay", False) is True
+        )
+
+    def reload_profile(self) -> None:
+        self.display_name.setText(str(self.repository.get("profile.display_name", "") or ""))
+
+    def _save_profile(self) -> None:
+        name = self.display_name.text().strip()
+        if not name:
+            self.profile_status.setText("Display name must not be empty.")
+            self.profile_status.setStyleSheet("color: #ff6b6b;")
+            self.display_name.setFocus()
+            return
+        # Only the profile keys are touched here, so saved statistics, game
+        # history and training progress are never affected.
+        self.repository.set("profile.display_name", name)
+        self.repository.set("profile.setup_completed", True)
+        self.profile_status.setText("Display name saved.")
+        self.profile_status.setStyleSheet("color: #62d68a;")
+        self.profile_saved.emit(name)
 
     def reload_accounts(self) -> None:
         lichess_user, chesscom_user = self.repository.main_accounts()
@@ -358,6 +408,11 @@ class SettingsPage(QWidget):
         self.api_key.setEnabled(not is_ollama)
         self.delete_key_button.setEnabled(not is_ollama)
 
+    def _performance_overlay_toggled(self, enabled: bool) -> None:
+        """Store the developer overlay choice and apply it without a restart."""
+        self.repository.set("dev.performance_overlay", bool(enabled))
+        self.performance_overlay_changed.emit(bool(enabled))
+
     def _save(self) -> None:
         try:
             appearance = self._appearance_from_controls()
@@ -365,6 +420,7 @@ class SettingsPage(QWidget):
             self.status.setText(str(exc))
             return
         save_appearance(self.repository, appearance)
+        self.repository.set("dev.performance_overlay", self.performance_overlay.isChecked())
         provider = self.provider.currentText()
         self.repository.set("ai.provider", provider)
         self.repository.set("ai.model", self.model.text().strip())
