@@ -1,0 +1,43 @@
+# Python environments and generated files
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build and packaged release outputs
+/build/
+/build-*/
+/dist/
+/dist-*/
+/_internal/
+/Atomic Lab Test/
+/AtomicLab.exe*
+*.log
+
+# Local credentials and configuration
+.env
+.env.*
+!.env.example
+.secrets/
+*.local
+*.local.*
+local.settings.*
+*.key
+*.pem
+*.p12
+*.pfx
+*.token
+
+# Local game data and archives
+*.db
+*.sqlite
+*.sqlite3
+*.pgn
+*.zip
+*.bak

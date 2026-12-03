@@ -1,0 +1,1 @@
+"""Fairy-Stockfish UCI integration."""

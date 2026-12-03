@@ -1,0 +1,103 @@
+from __future__ import annotations
+
+from PySide6.QtCore import QRect
+from PySide6.QtWidgets import QScrollArea
+
+from atomic_lab.gui.app import MainWindow
+from atomic_lab.storage.database import Database
+
+
+# The smallest entry matches the window's enforced minimum size; every page must
+# stay usable and unclipped across all of them.
+SUPPORTED_SIZES = [(960, 620), (1100, 720), (1260, 820), (1440, 900), (1600, 1000), (1920, 1080)]
+
+# (navigation row, page attribute, status/eval widget attribute) for every tab
+# that renders a chessboard.
+BOARD_TABS = [
+    (1, "review_page", "position_label"),
+    (4, "training_page", "eval_label"),
+]
+
+# Every main navigation entry, in the order the sidebar lists them.
+ALL_TABS = [
+    "Analysis",
+    "Game Review",
+    "Games Import",
+    "Mistake Database",
+    "Training",
+    "Statistics",
+    "Settings",
+]
+
+
+def _global_rect(widget) -> QRect:
+    top_left = widget.mapToGlobal(widget.rect().topLeft())
+    return QRect(top_left.x(), top_left.y(), widget.width(), widget.height())
+
+
+def _open_window(qtbot, tmp_path):
+    database = Database(tmp_path / "page-layouts.db")
+    database.migrate()
+    window = MainWindow(database, engine_path=None)
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.waitExposed(window)
+    return database, window
+
+
+def test_boards_are_never_obstructed_by_sidebar_or_status(qtbot, tmp_path) -> None:
+    """No chessboard may be covered, clipped, or obstructed by surrounding UI."""
+    database, window = _open_window(qtbot, tmp_path)
+    try:
+        for width, height in SUPPORTED_SIZES:
+            window.resize(width, height)
+            for row, page_attr, status_attr in BOARD_TABS:
+                window.navigation.setCurrentRow(row)
+                qtbot.wait(20)
+                page = getattr(window, page_attr)
+                board = _global_rect(page.board)
+                # Dedicated board container: the sidebar and the status/eval
+                # labels must never overlap the board.
+                sidebar = page.findChild(QScrollArea)
+                assert sidebar is not None, (page_attr, width, height)
+                assert not board.intersects(_global_rect(sidebar)), (page_attr, width, height)
+                assert not board.intersects(_global_rect(getattr(page, status_attr))), (page_attr, width, height)
+                # The whole board stays at or above its minimum footprint.
+                assert board.width() >= page.board.minimumWidth(), (page_attr, width, height)
+                assert board.height() >= page.board.minimumHeight(), (page_attr, width, height)
+                assert page.board.hasHeightForWidth() is True
+    finally:
+        database.close()
+
+
+def test_boards_grow_with_the_window(qtbot, tmp_path) -> None:
+    """The boards must resize intelligently instead of staying crushed."""
+    database, window = _open_window(qtbot, tmp_path)
+    try:
+        for row, page_attr, _status_attr in BOARD_TABS:
+            window.navigation.setCurrentRow(row)
+            window.resize(960, 620)
+            qtbot.wait(20)
+            page = getattr(window, page_attr)
+            small = min(page.board.width(), page.board.height())
+            window.resize(1600, 1000)
+            qtbot.wait(20)
+            large = min(page.board.width(), page.board.height())
+            assert large > small, (page_attr, small, large)
+    finally:
+        database.close()
+
+
+def test_no_page_is_clipped_at_the_minimum_window_size(qtbot, tmp_path) -> None:
+    """Every page must fit the enforced minimum window size without clipping."""
+    database, window = _open_window(qtbot, tmp_path)
+    try:
+        window.resize(960, 620)
+        qtbot.wait(20)
+        for row, name in enumerate(ALL_TABS):
+            window.navigation.setCurrentRow(row)
+            qtbot.wait(20)
+            page = window.page_stack.widget(row)
+            assert page.minimumSizeHint().height() <= page.height() + 1, name
+    finally:
+        database.close()
