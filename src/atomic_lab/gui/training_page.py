@@ -31,6 +31,7 @@ from atomic_lab.domain.analysis import (
     MoveAssessment,
     PositionAnalysis,
     assess_move,
+    detect_opponent_threat,
 )
 from atomic_lab.domain.game import GameSession
 from atomic_lab.domain.rules import (
@@ -41,7 +42,7 @@ from atomic_lab.domain.rules import (
 )
 from atomic_lab.engine.service import AnalysisCancelled, AnalysisRequest, AsyncEngineService
 from atomic_lab.engine.uci import EngineError, EngineSettings, UCIEngine
-from atomic_lab.gui.board_widget import BoardWidget
+from atomic_lab.gui.board_widget import ArrowSpec, BoardWidget
 from atomic_lab.gui.evaluation_bar import EvaluationBar
 from atomic_lab.gui.layout_parts import board_column, page_root, scrollable_sidebar, section_label
 from atomic_lab.gui.theme import CLASSIFICATION_COLORS
@@ -666,6 +667,7 @@ class TrainingPage(QWidget):
 
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
+        self.board.set_threat_arrows(None)
         self.board.set_hint_square(None)
         self.board.set_last_move(None)
         self.board.set_review_info()
@@ -768,6 +770,7 @@ class TrainingPage(QWidget):
         self.board.set_hint_square(None)
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
+        self.board.set_threat_arrows(None)
         self.board.set_review_info()
         self._sync_board_and_history()
         if record.explosion_squares:
@@ -1025,6 +1028,7 @@ class TrainingPage(QWidget):
         # Feature 5: never auto-reveal the engine's move once the quiz is solved.
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
+        self.board.set_threat_arrows(None)
         self.play_vs_computer_btn.setEnabled(self.engine_service is not None)
         self.prompt.setText(
             f"Congratulations! Quiz solved in {self.player_moves_done} move(s)! "
@@ -1047,7 +1051,7 @@ class TrainingPage(QWidget):
             self.attempt_recorded = True
             self.active_attempt_id = res.attempt_id
             self._refresh_history()
-        self._apply_assessment_to_ui(assessment, update_prompt=False)
+        self._apply_assessment_to_ui(assessment, update_prompt=False, show_threat=True)
         self._arm_try_again(max(0, self.session.ply - 1) if self.session is not None else 0)
         self.play_vs_computer_btn.setEnabled(self.engine_service is not None)
         self.prompt.setText(
@@ -1066,6 +1070,8 @@ class TrainingPage(QWidget):
             return
         self.quiz_moves = [(rec.move_uci, "") for rec in self.session.records]
         self._sync_board_and_history()
+        # The opponent's reply replaces any prior threat arrow on the board.
+        self.board.set_threat_arrows(None)
         if record.explosion_squares:
             self.board.show_explosion(record.explosion_squares)
         if during_quiz:
@@ -1125,7 +1131,25 @@ class TrainingPage(QWidget):
                     ),
                 )
 
-    def _apply_assessment_to_ui(self, assessment: MoveAssessment, *, update_prompt: bool = True) -> None:
+    def _opponent_threat_arrows(self, assessment: MoveAssessment) -> list[ArrowSpec] | None:
+        """Red arrow for the opponent's genuine reply to an incorrect move.
+
+        Reuses the analysis already computed for the played move (``assessment``)
+        instead of issuing a new engine search. The learner's own move and the
+        puzzle solution are always excluded so the arrow can never give away the
+        answer, and the position is left arrow-free when no real threat exists.
+        """
+        if self.current_quiz is None:
+            return None
+        excluded = {assessment.played_move, self.current_quiz.best_move}
+        threat = detect_opponent_threat(assessment.after, excluded=excluded)
+        if threat is None:
+            return None
+        return [ArrowSpec(uci=threat.uci, color="#d9534f", alpha=225, width=6.0)]
+
+    def _apply_assessment_to_ui(
+        self, assessment: MoveAssessment, *, update_prompt: bool = True, show_threat: bool = False
+    ) -> None:
         if assessment.after.variations:
             score = score_to_white(assessment.after.best_variation.score_white)
         else:
@@ -1144,6 +1168,11 @@ class TrainingPage(QWidget):
         # solution / continuation arrow is pushed onto the board here.
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
+        # Feature 1: an incorrect move may show the opponent's genuine reply as a
+        # red threat arrow. This is the engine's own candidate, never the played
+        # move nor the puzzle solution, and never invented when the position is
+        # quiet. Correct moves keep the board clear of arrows.
+        self.board.set_threat_arrows(self._opponent_threat_arrows(assessment) if show_threat else None)
         if update_prompt:
             if assessment.classification == "best":
                 self.prompt.setText(
@@ -1222,6 +1251,7 @@ class TrainingPage(QWidget):
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
         self.board.set_hint_square(None)
+        self.board.set_threat_arrows(None)
         self.board.set_review_info()
         self._sync_board_and_history()
         self._restore_ply_feedback()
@@ -1234,6 +1264,7 @@ class TrainingPage(QWidget):
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
         self.board.set_hint_square(None)
+        self.board.set_threat_arrows(None)
         self.board.set_review_info()
         self._sync_board_and_history()
         self._restore_ply_feedback()
@@ -1278,6 +1309,7 @@ class TrainingPage(QWidget):
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
         self.board.set_hint_square(None)
+        self.board.set_threat_arrows(None)
         self.board.set_review_info()
         self.class_label.setText("Classification: —")
         self.explanation.clear()
@@ -1311,6 +1343,7 @@ class TrainingPage(QWidget):
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
         self.board.set_hint_square(None)
+        self.board.set_threat_arrows(None)
         self.board.set_review_info()
         self.class_label.setText("Classification: —")
         self._sync_board_and_history()
@@ -1329,6 +1362,7 @@ class TrainingPage(QWidget):
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
         self.board.set_hint_square(None)
+        self.board.set_threat_arrows(None)
         self.board.set_review_info()
         self._sync_board_and_history()
         self._restore_ply_feedback()
@@ -1385,6 +1419,9 @@ class TrainingPage(QWidget):
         board = self.session.board
         if move not in board.legal_moves:
             return
+        # Feature 3: an explicit hint replaces any threat arrow so only the
+        # solution (origin square, then origin -> destination) is shown.
+        self.board.set_threat_arrows(None)
         if self.hint_level == 0:
             self.hint_level = 1
             self.board.set_hint_square(move.from_square)

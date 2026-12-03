@@ -39,6 +39,7 @@ exe = EXE(
     strip=False,
     upx=False,
     console=False,
+    icon=str(root / "assets" / "icon" / "atomic-lab.ico"),
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

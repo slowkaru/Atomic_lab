@@ -9,12 +9,19 @@ from atomic_lab.gui.developer_contacts import (
     LICHESS_ACCOUNTS,
 )
 from atomic_lab.gui.welcome_dialog import (
+    NameSetupDialog,
     WelcomeDialog,
+    ensure_profile_setup,
     ensure_welcome_acknowledged,
+    get_display_name,
+    is_profile_set_up,
     is_welcome_acknowledged,
     load_project_doc,
+    register_launch,
+    save_display_name,
 )
 from atomic_lab.storage.database import Database
+from atomic_lab.storage.repositories import SettingsRepository
 
 
 def test_welcome_dialog_gating_and_persistence(qtbot, tmp_path, monkeypatch) -> None:
@@ -121,3 +128,157 @@ def test_sidebar_developer_contacts_and_about_menu(qtbot, tmp_path, monkeypatch)
         monkeypatch.setattr(WelcomeDialog, "exec", fake_about_exec)
         window.about_action.trigger()
         assert captured == {"about_mode": True, "button_text": "Close"}
+
+
+def test_name_setup_dialog_rejects_blank_and_accepts_names(qtbot) -> None:
+    dialog = NameSetupDialog()
+    qtbot.addWidget(dialog)
+    assert dialog.continue_button.text() == "Continue"
+
+    # Empty and whitespace-only names must be rejected.
+    for blank in ("", "   ", "\t\n "):
+        dialog.name_input.setText(blank)
+        dialog.continue_button.click()
+        assert dialog.result() != int(QDialog.DialogCode.Accepted)
+        assert dialog.error_label.text()
+
+    # Normal names, spaces and Unicode are accepted.
+    dialog.name_input.setText("Kero")
+    dialog.continue_button.click()
+    assert dialog.result() == int(QDialog.DialogCode.Accepted)
+
+    unicode_dialog = NameSetupDialog()
+    qtbot.addWidget(unicode_dialog)
+    unicode_dialog.name_input.setText("李 雷")
+    unicode_dialog.continue_button.click()
+    assert unicode_dialog.result() == int(QDialog.DialogCode.Accepted)
+
+
+def test_register_launch_reports_first_launch_once(tmp_path) -> None:
+    with Database(tmp_path / "launch.db") as database:
+        database.migrate()
+        assert register_launch(database) is True
+        assert register_launch(database) is False
+        assert register_launch(database) is False
+
+
+def test_ensure_profile_setup_skips_users_who_already_have_a_name(tmp_path, monkeypatch) -> None:
+    with Database(tmp_path / "skip.db") as database:
+        database.migrate()
+        save_display_name(database, "Kero")
+        assert is_profile_set_up(database) is True
+        assert get_display_name(database) == "Kero"
+
+        calls = {"shown": 0}
+
+        def fail_if_shown(self: NameSetupDialog) -> int:
+            calls["shown"] += 1
+            return int(QDialog.DialogCode.Accepted)
+
+        monkeypatch.setattr(NameSetupDialog, "exec", fail_if_shown)
+        assert ensure_profile_setup(database) == "Kero"
+        assert calls["shown"] == 0
+
+
+def test_ensure_profile_setup_prompts_upgrade_user_without_name(tmp_path, monkeypatch) -> None:
+    with Database(tmp_path / "upgrade.db") as database:
+        database.migrate()
+        # An existing install that already has settings but no profile name.
+        repository = SettingsRepository(database)
+        repository.set("engine.depth", 21)
+        repository.set("player.lichess_username", "slowkaro")
+
+        def accept_with_name(self: NameSetupDialog) -> int:
+            self.name_input.setText("Kero")
+            return int(QDialog.DialogCode.Accepted)
+
+        monkeypatch.setattr(NameSetupDialog, "exec", accept_with_name)
+        assert ensure_profile_setup(database) == "Kero"
+
+        # Existing configuration is preserved untouched.
+        assert repository.get("engine.depth") == 21
+        assert repository.get("player.lichess_username") == "slowkaro"
+        assert get_display_name(database) == "Kero"
+        assert is_profile_set_up(database) is True
+
+
+def test_first_run_dialog_personalizes_home_greeting(qtbot, tmp_path, monkeypatch) -> None:
+    with Database(tmp_path / "first-run.db") as database:
+        database.migrate()
+        window = MainWindow(database, engine_path=None)
+        qtbot.addWidget(window)
+        assert window.home_page.welcome_title.text() == "Welcome!"
+
+        def accept_with_name(self: NameSetupDialog) -> int:
+            self.name_input.setText("Kero")
+            return int(QDialog.DialogCode.Accepted)
+
+        monkeypatch.setattr(NameSetupDialog, "exec", accept_with_name)
+        window._present_first_run_setup()
+
+        assert get_display_name(database) == "Kero"
+        assert window.home_page.welcome_title.text() == "Welcome, Kero!"
+        assert window.home_page.name_input.isHidden()
+        assert window.settings_page.display_name.text() == "Kero"
+
+
+def test_greeting_uses_launch_history_not_tab_navigation(qtbot, tmp_path) -> None:
+    with Database(tmp_path / "greeting.db") as database:
+        database.migrate()
+        window = MainWindow(database, engine_path=None)
+        qtbot.addWidget(window)
+
+        window.settings_page.display_name.setText("Kero")
+        window.settings_page.save_profile_button.click()
+        assert window.home_page.welcome_title.text() == "Welcome, Kero!"
+
+        # Navigating between tabs must not change the greeting.
+        for row in range(window.navigation.count()):
+            window.navigation.setCurrentRow(row)
+            assert window.home_page.welcome_title.text() == "Welcome, Kero!"
+        window.close()
+
+        # A brand new launch (same database) is now a returning launch.
+        returning_window = MainWindow(database, engine_path=None)
+        qtbot.addWidget(returning_window)
+        assert returning_window.home_page.welcome_title.text() == "Welcome back, Kero!"
+
+
+def test_settings_rejects_blank_name_and_updates_home_immediately(qtbot, tmp_path) -> None:
+    with Database(tmp_path / "settings-profile.db") as database:
+        database.migrate()
+        window = MainWindow(database, engine_path=None)
+        qtbot.addWidget(window)
+        repository = SettingsRepository(database)
+
+        window.settings_page.display_name.setText("   ")
+        window.settings_page.save_profile_button.click()
+        assert repository.get("profile.display_name", None) is None
+        assert "empty" in window.settings_page.profile_status.text().lower()
+
+        window.settings_page.display_name.setText("Kero")
+        window.settings_page.save_profile_button.click()
+        assert repository.get("profile.display_name") == "Kero"
+        assert window.home_page.welcome_title.text() == "Welcome, Kero!"
+
+        # Changing the name does not disturb unrelated settings.
+        repository.set("engine.threads", 3)
+        window.settings_page.display_name.setText("Kero Two")
+        window.settings_page.save_profile_button.click()
+        assert repository.get("engine.threads") == 3
+        assert get_display_name(database) == "Kero Two"
+
+
+def test_display_name_persists_across_restart(qtbot, tmp_path) -> None:
+    with Database(tmp_path / "persist.db") as database:
+        database.migrate()
+        window = MainWindow(database, engine_path=None)
+        qtbot.addWidget(window)
+        window.settings_page.display_name.setText("Kero")
+        window.settings_page.save_profile_button.click()
+        window.close()
+
+        restarted = MainWindow(database, engine_path=None)
+        qtbot.addWidget(restarted)
+        assert restarted.settings_page.display_name.text() == "Kero"
+        assert get_display_name(database) == "Kero"

@@ -14,17 +14,19 @@ SUPPORTED_SIZES = [(960, 620), (1100, 720), (1260, 820), (1440, 900), (1600, 100
 # (navigation row, page attribute, status/eval widget attribute) for every tab
 # that renders a chessboard.
 BOARD_TABS = [
-    (1, "review_page", "position_label"),
-    (4, "training_page", "eval_label"),
+    (4, "review_page", "position_label"),
+    (2, "training_page", "eval_label"),
 ]
 
 # Every main navigation entry, in the order the sidebar lists them.
 ALL_TABS = [
-    "Analysis",
+    "Home",
+    "Analyze",
+    "Train",
+    "Explore",
     "Game Review",
     "Games Import",
     "Mistake Database",
-    "Training",
     "Statistics",
     "Settings",
 ]

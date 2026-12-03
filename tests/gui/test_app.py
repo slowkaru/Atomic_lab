@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QTimer
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QCloseEvent, QGuiApplication
 from PySide6.QtWidgets import QApplication
 
 from atomic_lab.gui.app import MainWindow
@@ -10,21 +10,35 @@ from atomic_lab.storage.database import Database
 from atomic_lab.storage.repositories import SettingsRepository
 
 
-def test_main_window_builds_all_seven_pages(qtbot, tmp_path) -> None:
+def test_main_window_builds_all_existing_pages_and_dashboard(qtbot, tmp_path) -> None:
     with Database(tmp_path / "gui.db") as database:
         database.migrate()
         window = MainWindow(database, engine_path=None)
         qtbot.addWidget(window)
 
-        assert window.page_stack.count() == 7
-        assert window.navigation.count() == 7
+        assert window.page_stack.count() == 9
+        assert window.navigation.count() == 9
         labels = [window.navigation.item(i).text() for i in range(window.navigation.count())]
-        assert "Games Import" in labels
+        assert labels == [
+            "Home",
+            "Analyze",
+            "Train",
+            "Explore",
+            "Game Review",
+            "Games Import",
+            "Mistake Database",
+            "Statistics",
+            "Settings",
+        ]
         assert "Lichess Import" not in labels
-        # Badges live inside the pages, not beside the sidebar nav items.
-        assert window.navigation.item(1).icon().isNull()
-        assert window.navigation.item(2).icon().isNull()
-        assert window.page_stack.currentWidget() is window.analysis_page
+        assert window.page_stack.currentWidget() is window.home_page
+        assert window.navigation_rows["analysis"] == 1
+        assert window.navigation_rows["explore"] == 3
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            assert window.width() == min(1680, max(960, available.width() - 40))
+            assert window.height() == min(960, max(620, available.height() - 40))
         window.show()
         qtbot.waitExposed(window)
         window.grab()
@@ -65,3 +79,40 @@ def test_window_close_waits_for_background_import_and_training(qtbot, tmp_path, 
         assert window.training_page.cancel_event.is_set()
         window.import_page._running = False
         window.training_page._generating = False
+
+
+def test_performance_overlay_is_off_by_default_and_toggles_live(qtbot, tmp_path) -> None:
+    with Database(tmp_path / "overlay.db") as database:
+        database.migrate()
+        window = MainWindow(database, engine_path=None)
+        qtbot.addWidget(window)
+        window.show()
+        qtbot.waitExposed(window)
+
+        overlay = window.performance_overlay
+        assert not overlay.is_active()
+        assert not overlay.isVisible()
+        assert window.settings_page.performance_overlay.isChecked() is False
+
+        window.settings_page.performance_overlay.setChecked(True)
+        assert overlay.is_active()
+        assert overlay.isVisible()
+        assert "FPS" in overlay.fps_label.text()
+        assert SettingsRepository(database).get("dev.performance_overlay") is True
+
+        window.settings_page.performance_overlay.setChecked(False)
+        assert not overlay.is_active()
+        assert not overlay.isVisible()
+        assert SettingsRepository(database).get("dev.performance_overlay") is False
+
+
+def test_performance_overlay_restores_saved_choice_on_launch(qtbot, tmp_path) -> None:
+    with Database(tmp_path / "overlay-restore.db") as database:
+        database.migrate()
+        SettingsRepository(database).set("dev.performance_overlay", True)
+
+        window = MainWindow(database, engine_path=None)
+        qtbot.addWidget(window)
+
+        assert window.performance_overlay.is_active()
+        assert window.settings_page.performance_overlay.isChecked() is True
