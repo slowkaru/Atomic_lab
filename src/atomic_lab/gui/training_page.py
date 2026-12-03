@@ -1058,15 +1058,6 @@ class TrainingPage(QWidget):
         )
         self._request_quiz_threat_analysis(self.session.fen() if self.session is not None else "")
 
-    @staticmethod
-    def _threat_fen_for(board: chess.variant.AtomicBoard) -> str | None:
-        if board.is_game_over() or board.is_check():
-            return None
-        flipped = board.copy()
-        flipped.turn = not board.turn
-        flipped.ep_square = None
-        return flipped.fen()
-
     def _request_quiz_threat_analysis(self, position_fen: str) -> None:
         if (
             self.engine_service is None
@@ -1077,13 +1068,9 @@ class TrainingPage(QWidget):
         ):
             self.board.set_threat_arrows([])
             return
-        threat_fen = self._threat_fen_for(self.session.board)
-        if threat_fen is None:
-            self.board.set_threat_arrows([])
-            return
         quiz_id = self.current_quiz.id
         self._submit_engine_request(
-            threat_fen,
+            position_fen,
             lambda analysis, expected=position_fen, expected_quiz=quiz_id: self._apply_quiz_threat_analysis(
                 expected, expected_quiz, analysis
             ),
@@ -1102,7 +1089,8 @@ class TrainingPage(QWidget):
             or not self.quiz_failed
             or self.hint_level > 0
             or self.session.fen() != position_fen
-            or analysis.fen != self._threat_fen_for(self.session.board)
+            or analysis.fen != position_fen
+            or not analysis.analysis_complete
         ):
             return
 
@@ -1118,7 +1106,11 @@ class TrainingPage(QWidget):
                 move = chess.Move.from_uci(line.pv[0])
             except ValueError:
                 continue
-            if move not in threat_board.legal_moves or line.pv[0] == self.current_quiz.best_move:
+            if (
+                move not in threat_board.legal_moves
+                or line.pv[0] == self.current_quiz.best_move
+                or not (threat_board.is_capture(move) or threat_board.gives_check(move))
+            ):
                 continue
             arrows.append(
                 ArrowSpec(

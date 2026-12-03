@@ -194,36 +194,91 @@ def test_incorrect_move_shows_only_genuine_threats_not_the_solution(qtbot, tmp_p
 
         assert page.session is not None and page.current_quiz is not None
         position_fen = page.session.fen()
-        threat_fen = page._threat_fen_for(page.session.board)
-        assert threat_fen is not None
+        assert page.session.board.turn == chess.BLACK
+        assert page.session.board.fen() == position_fen
         score = chess.engine.PovScore(chess.engine.Cp(20), chess.WHITE)
-        threat_analysis = PositionAnalysis(
-            fen=threat_fen,
+        white_turn_analysis = PositionAnalysis(
+            fen=position_fen.replace(" b ", " w "),
             depth=8,
             nodes=200,
             variations=(
-                EngineVariation(1, score, ("e2e4",)),
-                EngineVariation(2, score, ("a2a3",)),
-                EngineVariation(3, score, ("g1f3",)),
+                EngineVariation(1, score, ("b1c3",)),
+                EngineVariation(2, score, ("g1f3",)),
+            ),
+        )
+        page.engine_service = object()
+        submitted_fens: list[str] = []
+        page._submit_engine_request = lambda fen, _callback: submitted_fens.append(fen)
+        page._request_quiz_threat_analysis(position_fen)
+        assert submitted_fens == [position_fen]
+
+        threat_analysis = PositionAnalysis(
+            fen=position_fen,
+            depth=8,
+            nodes=200,
+            variations=(
+                EngineVariation(1, score, ("b1c3",)),
+                EngineVariation(2, score, ("g1f3",)),
+                EngineVariation(3, score, ("d2d4",)),
+                EngineVariation(4, score, ("e7e5",)),
+                EngineVariation(5, score, ("d7d5",)),
             ),
         )
 
         page._apply_quiz_threat_analysis(position_fen, page.current_quiz.id, threat_analysis)
 
-        assert [arrow.uci for arrow in page.board.threat_arrows] == ["a2a3", "g1f3"]
+        # Legal but quiet opponent continuations are not tactical threats.
+        assert page.board.threat_arrows == []
         assert page.board.best_move is None
+
+        page._apply_quiz_threat_analysis(position_fen, page.current_quiz.id, white_turn_analysis)
+        assert page.board.threat_arrows == []
+
+        tactical_fen = "4r1k1/8/8/8/8/8/4P3/4K3 b - - 0 1"
+        page.session.load_fen(tactical_fen)
+        page._sync_board_and_history()
+        page._request_quiz_threat_analysis(tactical_fen)
+        assert submitted_fens == [position_fen, tactical_fen]
+        tactical_analysis = PositionAnalysis(
+            fen=tactical_fen,
+            depth=8,
+            nodes=200,
+            variations=(EngineVariation(1, score, ("e8e2",)),),
+        )
+        page._apply_quiz_threat_analysis(tactical_fen, page.current_quiz.id, tactical_analysis)
+        page.engine_service = None
+        threat = chess.Move.from_uci(page.board.threat_arrows[0].uci)
+        assert page.board.threat_arrows[0].uci == "e8e2"
+        assert threat in page.session.board.legal_moves
+        assert page.session.board.piece_at(threat.from_square).color == chess.BLACK
+        after_threat = page.session.board.copy()
+        after_threat.push(threat)
+        assert after_threat.outcome().winner == chess.BLACK
+
+        page._apply_quiz_threat_analysis(
+            tactical_fen,
+            page.current_quiz.id,
+            PositionAnalysis(
+                fen=tactical_fen,
+                depth=8,
+                nodes=200,
+                variations=(EngineVariation(1, score, ("e2e4",)),),
+            ),
+        )
+        assert page.board.threat_arrows == []
 
         # An empty engine result must not produce guessed arrows.
         page._apply_quiz_threat_analysis(
-            position_fen,
+            tactical_fen,
             page.current_quiz.id,
-            PositionAnalysis(fen=threat_fen, depth=0, nodes=0, variations=()),
+            PositionAnalysis(fen=tactical_fen, depth=0, nodes=0, variations=()),
         )
         assert page.board.threat_arrows == []
 
         page.hint_level = 1
-        page._apply_quiz_threat_analysis(position_fen, page.current_quiz.id, threat_analysis)
+        page._apply_quiz_threat_analysis(tactical_fen, page.current_quiz.id, tactical_analysis)
         assert page.board.threat_arrows == []
+
         page.close()
 
 
