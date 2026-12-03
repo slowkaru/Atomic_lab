@@ -41,7 +41,7 @@ from atomic_lab.domain.rules import (
 )
 from atomic_lab.engine.service import AnalysisCancelled, AnalysisRequest, AsyncEngineService
 from atomic_lab.engine.uci import EngineError, EngineSettings, UCIEngine
-from atomic_lab.gui.board_widget import BoardWidget
+from atomic_lab.gui.board_widget import ArrowSpec, BoardWidget
 from atomic_lab.gui.evaluation_bar import EvaluationBar
 from atomic_lab.gui.layout_parts import board_column, page_root, scrollable_sidebar, section_label
 from atomic_lab.gui.theme import CLASSIFICATION_COLORS
@@ -712,6 +712,7 @@ class TrainingPage(QWidget):
             return
         board = self.session.board
         self.board.set_board(board)
+        self.board.set_threat_arrows([])
         if self.session.ply > 0:
             record = self.session.records[self.session.ply - 1]
             move = chess.Move.from_uci(record.move_uci)
@@ -1025,6 +1026,7 @@ class TrainingPage(QWidget):
         # Feature 5: never auto-reveal the engine's move once the quiz is solved.
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
+        self.board.set_threat_arrows([])
         self.play_vs_computer_btn.setEnabled(self.engine_service is not None)
         self.prompt.setText(
             f"Congratulations! Quiz solved in {self.player_moves_done} move(s)! "
@@ -1054,6 +1056,82 @@ class TrainingPage(QWidget):
             f"Incorrect ({assessment.played_move}, {assessment.classification}, loss {assessment.eval_loss} cp). "
             f"Click '← Try Again' to retry or 'Hint' for the best move."
         )
+        self._request_quiz_threat_analysis(self.session.fen() if self.session is not None else "")
+
+    @staticmethod
+    def _threat_fen_for(board: chess.variant.AtomicBoard) -> str | None:
+        if board.is_game_over() or board.is_check():
+            return None
+        flipped = board.copy()
+        flipped.turn = not board.turn
+        flipped.ep_square = None
+        return flipped.fen()
+
+    def _request_quiz_threat_analysis(self, position_fen: str) -> None:
+        if (
+            self.engine_service is None
+            or self.session is None
+            or self.current_quiz is None
+            or not self.quiz_failed
+            or self.session.fen() != position_fen
+        ):
+            self.board.set_threat_arrows([])
+            return
+        threat_fen = self._threat_fen_for(self.session.board)
+        if threat_fen is None:
+            self.board.set_threat_arrows([])
+            return
+        quiz_id = self.current_quiz.id
+        self._submit_engine_request(
+            threat_fen,
+            lambda analysis, expected=position_fen, expected_quiz=quiz_id: self._apply_quiz_threat_analysis(
+                expected, expected_quiz, analysis
+            ),
+        )
+
+    def _apply_quiz_threat_analysis(
+        self,
+        position_fen: str,
+        quiz_id: int,
+        analysis: PositionAnalysis,
+    ) -> None:
+        if (
+            self.session is None
+            or self.current_quiz is None
+            or self.current_quiz.id != quiz_id
+            or not self.quiz_failed
+            or self.hint_level > 0
+            or self.session.fen() != position_fen
+            or analysis.fen != self._threat_fen_for(self.session.board)
+        ):
+            return
+
+        threat_board = board_from_fen(analysis.fen)
+        alphas = (210, 145, 95, 65, 45)
+        widths = (5.5, 4.6, 4.0, 3.4, 3.0)
+        arrows: list[ArrowSpec] = []
+        variations = sorted(analysis.variations, key=lambda line: line.multipv)[:5]
+        for idx, line in enumerate(variations):
+            if not line.pv:
+                continue
+            try:
+                move = chess.Move.from_uci(line.pv[0])
+            except ValueError:
+                continue
+            if move not in threat_board.legal_moves or line.pv[0] == self.current_quiz.best_move:
+                continue
+            arrows.append(
+                ArrowSpec(
+                    uci=line.pv[0],
+                    color="#d9534f",
+                    alpha=alphas[idx] if idx < len(alphas) else 45,
+                    width=widths[idx] if idx < len(widths) else 3.0,
+                )
+            )
+        self.board.set_threat_arrows(arrows)
+        current_analysis = self._position_analyses.get(position_fen)
+        if current_analysis is not None:
+            self._display_position_analysis(current_analysis)
 
     def _apply_engine_reply(self, expected_fen: str, reply_uci: str, *, during_quiz: bool) -> None:
         self._awaiting_engine_reply = False
@@ -1221,6 +1299,7 @@ class TrainingPage(QWidget):
         self.session.undo()
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
+        self.board.set_threat_arrows([])
         self.board.set_hint_square(None)
         self.board.set_review_info()
         self._sync_board_and_history()
@@ -1389,6 +1468,7 @@ class TrainingPage(QWidget):
             self.hint_level = 1
             self.board.set_hint_square(move.from_square)
             self.board.set_best_move(None)
+            self.board.set_threat_arrows([])
             self.hint_button.setText("Show best move")
             self.reset_button.setEnabled(True)
             piece = board.piece_at(move.from_square)
@@ -1399,6 +1479,7 @@ class TrainingPage(QWidget):
         else:
             self.hint_level = 2
             self.board.set_hint_square(None)
+            self.board.set_threat_arrows([])
             self.board.set_best_move(best_uci)
             self.hint_button.setText("Hint")
             self.reset_button.setEnabled(True)

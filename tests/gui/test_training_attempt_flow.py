@@ -10,8 +10,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import chess
+import chess.engine
 import pytest
 
+from atomic_lab.domain.analysis import EngineVariation, PositionAnalysis
+from atomic_lab.gui.board_widget import ArrowSpec
 from atomic_lab.gui.training_page import TrainingPage
 from atomic_lab.storage.database import Database
 from atomic_lab.storage.repositories import (
@@ -96,6 +99,7 @@ def test_correct_move_does_not_auto_reveal_the_solution(qtbot, tmp_path: Path) -
         # Solving the quiz must not push the engine's move/line onto the board.
         assert page.board.best_move is None
         assert page.board.secondary_move is None
+        assert page.board.threat_arrows == []
         page.close()
 
 
@@ -112,6 +116,7 @@ def test_incorrect_move_does_not_auto_reveal_the_solution(qtbot, tmp_path: Path)
         assert page.quiz_failed is True
         assert page.board.best_move is None
         assert page.board.secondary_move is None
+        assert page.board.threat_arrows == []
         # Neither the prompt nor the feedback panel names the solution.
         assert "e2e4" not in page.prompt.text()
         assert "e2e4" not in page.explanation.toPlainText()
@@ -146,6 +151,7 @@ def test_try_again_restores_position_and_reactivates_the_quiz(qtbot, tmp_path: P
 
         page._on_move_played("d2d4")
         assert page.quiz_failed is True
+        page.board.set_threat_arrows([ArrowSpec("a2a3", color="#d9534f")])
         assert page.session is not None and page.session.ply == 1
         assert page.try_again_button.isEnabled() is True
         quiz_id = page.current_quiz.id
@@ -162,6 +168,7 @@ def test_try_again_restores_position_and_reactivates_the_quiz(qtbot, tmp_path: P
         assert page.quiz_completed is False
         assert page.answered is False
         assert page.board.best_move is None
+        assert page.board.threat_arrows == []
         assert page.class_label.text() == "Classification: —"
         assert page.try_again_button.isEnabled() is False
         # It never advances to the next puzzle ...
@@ -173,6 +180,50 @@ def test_try_again_restores_position_and_reactivates_the_quiz(qtbot, tmp_path: P
         # The learner can now solve it and the retry is evaluated normally.
         page._on_move_played("e2e4")
         assert page.quiz_completed is True
+        page.close()
+
+
+def test_incorrect_move_shows_only_genuine_threats_not_the_solution(qtbot, tmp_path: Path) -> None:
+    with Database(tmp_path / "threats.db") as database:
+        database.migrate()
+        _seed_mistake(database)
+        page = TrainingPage(database, engine_path=None)
+        qtbot.addWidget(page)
+        page.generate_button.click()
+        page._on_move_played("d2d4")
+
+        assert page.session is not None and page.current_quiz is not None
+        position_fen = page.session.fen()
+        threat_fen = page._threat_fen_for(page.session.board)
+        assert threat_fen is not None
+        score = chess.engine.PovScore(chess.engine.Cp(20), chess.WHITE)
+        threat_analysis = PositionAnalysis(
+            fen=threat_fen,
+            depth=8,
+            nodes=200,
+            variations=(
+                EngineVariation(1, score, ("e2e4",)),
+                EngineVariation(2, score, ("a2a3",)),
+                EngineVariation(3, score, ("g1f3",)),
+            ),
+        )
+
+        page._apply_quiz_threat_analysis(position_fen, page.current_quiz.id, threat_analysis)
+
+        assert [arrow.uci for arrow in page.board.threat_arrows] == ["a2a3", "g1f3"]
+        assert page.board.best_move is None
+
+        # An empty engine result must not produce guessed arrows.
+        page._apply_quiz_threat_analysis(
+            position_fen,
+            page.current_quiz.id,
+            PositionAnalysis(fen=threat_fen, depth=0, nodes=0, variations=()),
+        )
+        assert page.board.threat_arrows == []
+
+        page.hint_level = 1
+        page._apply_quiz_threat_analysis(position_fen, page.current_quiz.id, threat_analysis)
+        assert page.board.threat_arrows == []
         page.close()
 
 
