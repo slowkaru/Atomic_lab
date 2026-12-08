@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import logging
 import os
 import sys
+import threading
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QSize, QTimer, Qt
+from PySide6.QtCore import QPoint, QSize, QThreadPool, QTimer, Qt, Slot
 from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPen, QPixmap, QPolygon
 from PySide6.QtWidgets import (
     QApplication,
@@ -37,8 +39,19 @@ from atomic_lab.gui.theme import load_application_fonts
 from atomic_lab.gui.themes import AppearanceSettings, build_stylesheet, load_appearance
 from atomic_lab.gui.training_page import TrainingPage
 from atomic_lab.gui.welcome_dialog import WelcomeDialog, ensure_profile_setup, register_launch
-from atomic_lab.storage.database import Database
+from atomic_lab.gui.workers import CallbackRelay, Worker
+from atomic_lab.storage.database import (
+    MIGRATION_UPGRADE_ENABLED,
+    SCHEMA_VERSION,
+    Database,
+    peek_database_state,
+    requires_protected_upgrade,
+)
 from atomic_lab.storage.repositories import SettingsRepository
+from atomic_lab.storage.self_test import run_storage_self_test
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _navigation_icon(name: str) -> QIcon:
@@ -123,6 +136,12 @@ class MainWindow(QMainWindow):
         # Greeting history is keyed off how many times the app has launched, so
         # navigating between tabs never re-triggers "Welcome back".
         self._returning = not register_launch(database)
+        # Explorer coverage reconciliation runs on a dedicated worker, never on
+        # the GUI thread, and only once the window is on screen (see
+        # ``start_background_maintenance``).
+        self._maintenance_started = False
+        self._reconciliation_cancel: threading.Event | None = None
+        self._reconciliation_pool: QThreadPool | None = None
         self.credentials = CredentialStore()
         self.setWindowTitle("Atomic Lab")
         self.setWindowFlags(
@@ -151,6 +170,7 @@ class MainWindow(QMainWindow):
 
         self.sidebar = QWidget()
         self.sidebar.setObjectName("AppSidebar")
+        self._sidebar_layout = None
         self.sidebar.setStyleSheet(
             """
             QWidget#AppSidebar { background:#11141f; border-right:1px solid #2b3040; }
@@ -159,19 +179,20 @@ class MainWindow(QMainWindow):
             }
             QListWidget#MainNavigation::item {
                 color:#c0c6d6; border:1px solid transparent; border-radius:9px;
-                min-height:34px; padding:5px 8px; margin:2px 0;
+                min-height:38px; padding:6px 9px; margin:3px 0;
             }
-            QListWidget#MainNavigation::item:hover { background:#202536; color:white; }
+            QListWidget#MainNavigation::item:hover { background:#202536; color:white; border-color:#2d3449; }
             QListWidget#MainNavigation::item:selected {
-                background:#2b2435; color:white; border-left:3px solid #d94f70;
+                background:#302438; color:white; border-left:4px solid #d94f70;
             }
             """
         )
-        self.sidebar.setFixedWidth(212)
+        self.sidebar.setFixedWidth(228)
         self._sidebar_collapsed = False
         sidebar_layout = QVBoxLayout(self.sidebar)
-        sidebar_layout.setContentsMargins(12, 10, 12, 10)
-        sidebar_layout.setSpacing(9)
+        self._sidebar_layout = sidebar_layout
+        sidebar_layout.setContentsMargins(13, 10, 13, 10)
+        sidebar_layout.setSpacing(10)
 
         sidebar_header = QHBoxLayout()
         sidebar_header.setContentsMargins(0, 0, 0, 0)
@@ -186,15 +207,15 @@ class MainWindow(QMainWindow):
         self.sidebar_brand_block = QWidget()
         brand_layout = QVBoxLayout(self.sidebar_brand_block)
         brand_layout.setContentsMargins(0, 0, 0, 6)
-        brand_layout.setSpacing(3)
+        brand_layout.setSpacing(4)
         self.sidebar_logo = AtomMark(self.sidebar_brand_block)
-        self.sidebar_logo.setFixedSize(78, 78)
+        self.sidebar_logo.setFixedSize(86, 86)
         self.sidebar_brand = QLabel("Atomic Lab")
         self.sidebar_brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.sidebar_brand.setStyleSheet("font-size:19px; font-weight:750; color:#f3f4fa;")
+        self.sidebar_brand.setStyleSheet("font-size:20px; font-weight:750; color:#f3f4fa;")
         self.sidebar_subtitle = QLabel("Your Atomic Chess Workshop")
         self.sidebar_subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.sidebar_subtitle.setStyleSheet("font-size:10px; color:#a3abc0;")
+        self.sidebar_subtitle.setStyleSheet("font-size:10.5px; color:#a3abc0;")
         brand_layout.addWidget(self.sidebar_logo, 0, Qt.AlignmentFlag.AlignHCenter)
         brand_layout.addWidget(self.sidebar_brand)
         brand_layout.addWidget(self.sidebar_subtitle)
@@ -214,10 +235,12 @@ class MainWindow(QMainWindow):
             ("Statistics", "statistics"),
             ("Settings", "settings"),
         )
-        self.navigation.setIconSize(QSize(20, 20))
+        self.navigation.setIconSize(QSize(22, 22))
+        self._navigation_labels = tuple(text for text, _icon_name in navigation_items)
         for text, icon_name in navigation_items:
             item = QListWidgetItem(_navigation_icon(icon_name), text)
             item.setToolTip(text)
+            item.setData(Qt.ItemDataRole.AccessibleTextRole, text)
             self.navigation.addItem(item)
         self.developer_contacts = DeveloperContactsWidget(self.sidebar)
         sidebar_layout.addWidget(self.navigation, 1)
@@ -227,12 +250,15 @@ class MainWindow(QMainWindow):
 
         self.home_page = HomeDashboardPage(database, returning=self._returning)
         self.analysis_page = AnalysisPage(database, engine_path, self.credentials)
-        self.review_page = ReviewPage(database, engine_path, self.credentials)
-        self.import_page = ImportPage(database, engine_path)
-        self.explore_page = ExplorePage()
-        self.database_page = DatabasePage(database)
+        # Heavy pages build their widgets eagerly but defer their first database
+        # load until the page is actually shown, so a million-game corpus never
+        # delays application startup.
+        self.review_page = ReviewPage(database, engine_path, self.credentials, defer_initial_load=True)
+        self.import_page = ImportPage(database, engine_path, defer_initial_load=True)
+        self.explore_page = ExplorePage(database, engine_path, defer_initial_load=True)
+        self.database_page = DatabasePage(database, defer_initial_load=True)
         self.training_page = TrainingPage(database, engine_path)
-        self.statistics_page = StatisticsPage(database)
+        self.statistics_page = StatisticsPage(database, defer_initial_load=True)
         self.settings_page = SettingsPage(database, self.credentials)
         self.navigation_rows = {
             "home": 0,
@@ -283,9 +309,16 @@ class MainWindow(QMainWindow):
         self.settings_page.settings_saved.connect(self.analysis_page.reload_ai_settings)
         self.settings_page.settings_saved.connect(self.review_page.reload_ai_settings)
         self.settings_page.settings_saved.connect(self.database_page.refresh)
+        # A restored database reopens the shared connection with different
+        # contents, so every page that caches data is refreshed.
+        self.settings_page.database_restored.connect(self._on_database_restored)
         self.database_page.accounts_updated.connect(self.settings_page.reload_accounts)
+        self.database_page.accounts_updated.connect(self.home_page.invalidate_data)
         self.database_page.database_cleared.connect(self._on_database_cleared)
+        self.database_page.database_updated.connect(self._on_database_updated)
         self.import_page.quizzes_created.connect(self._on_quizzes_created)
+        self.import_page.import_completed.connect(self.explore_page.refresh)
+        self.import_page.import_completed.connect(self.home_page.invalidate_data)
         self.import_page.open_game_in_analysis.connect(self._on_open_game_in_analysis)
         self.import_page.open_game_in_review.connect(self._on_open_game_in_review)
         self.review_page.review_completed.connect(self._on_review_completed)
@@ -295,8 +328,15 @@ class MainWindow(QMainWindow):
         self.training_page.open_source_game_in_analysis.connect(
             self._on_open_training_source_game_in_analysis
         )
+        self.training_page.quiz_attempt_recorded.connect(
+            self.home_page.invalidate_data
+        )
+        self.explore_page.open_source_game_in_analysis.connect(
+            self._on_open_explorer_position_in_analysis
+        )
         self.training_page.open_in_review.connect(self._on_open_training_position_in_review)
         self.statusBar().showMessage("●  Ready")
+        self.home_page.refresh_failed.connect(self.statusBar().showMessage)
         self.statusBar().addPermanentWidget(QLabel("Atomic Lab v0.1.0"))
         self.statusBar().addPermanentWidget(QLabel("Atomic Chess  ·  Offline Mode"))
 
@@ -316,6 +356,85 @@ class MainWindow(QMainWindow):
         if name:
             self.home_page.set_greeting(name, returning=self._returning)
             self.settings_page.reload_profile()
+
+    def start_background_maintenance(self) -> None:
+        """Reconcile Explorer coverage on a worker, off the startup path.
+
+        Called once the window is on screen (see :func:`main`) so a database that
+        still owes the pre-v10 coverage pass is reconciled by a dedicated worker
+        on its own connection instead of blocking startup. The pass is durable and
+        resumable -- the worker commits bounded atomic batches, so an
+        interruption, cancellation or restart resumes from the last committed
+        checkpoint. Idempotent: a second call does nothing, and a database with
+        nothing to reconcile never starts a worker at all.
+        """
+        if self._maintenance_started:
+            return
+        self._maintenance_started = True
+        if not self.database.coverage_reconciliation_needed():
+            return
+        self._reconciliation_cancel = threading.Event()
+        self._reconciliation_pool = QThreadPool(self)
+        self._reconciliation_pool.setMaxThreadCount(1)
+        self._launch_reconciliation()
+
+    def _launch_reconciliation(self) -> None:
+        cancel = self._reconciliation_cancel
+        pool = self._reconciliation_pool
+        if cancel is None or pool is None:
+            return
+
+        def reconcile() -> bool:
+            # ``write_connection`` opens a worker-owned handle inside this
+            # QRunnable's thread, so the reconciliation never touches the shared
+            # GUI-thread connection.
+            with self.database.write_connection() as connection:
+                return self.database.drive_coverage_reconciliation(
+                    connection, cancel_event=cancel
+                )
+
+        worker = Worker(reconcile)
+        relay = CallbackRelay(
+            self._on_reconciliation_done, self._on_reconciliation_failed, self
+        )
+        worker.signals.result.connect(relay.deliver_result)
+        worker.signals.error.connect(relay.deliver_error)
+        pool.start(worker)
+
+    @Slot(object)
+    def _on_reconciliation_done(self, completed: object) -> None:
+        self._reconciliation_cancel = None
+        self._reconciliation_pool = None
+
+    @Slot(str)
+    def _on_reconciliation_failed(self, message: str) -> None:
+        # The worker hands back a diagnostic string; keep it in the log and tell
+        # the user in plain terms that the pass will resume, without showing a
+        # raw error.
+        LOGGER.error("Explorer coverage reconciliation did not finish: %s", message)
+        self._reconciliation_cancel = None
+        self._reconciliation_pool = None
+        self.statusBar().showMessage(
+            "Explorer data preparation could not finish; it will resume "
+            "automatically next time.",
+            10000,
+        )
+
+    def _stop_background_maintenance(self) -> None:
+        """Cancel the maintenance worker and wait for it to stop touching the DB.
+
+        The cancel event makes :meth:`Database.drive_coverage_reconciliation`
+        stop before its next batch; the committed checkpoint and maintenance
+        state are left intact so the next launch resumes the pass.
+        """
+        if self._reconciliation_cancel is not None:
+            self._reconciliation_cancel.set()
+        pool = self._reconciliation_pool
+        if pool is not None:
+            pool.clear()
+            pool.waitForDone()
+        self._reconciliation_cancel = None
+        self._reconciliation_pool = None
 
     def apply_appearance(self, appearance: AppearanceSettings) -> None:
         self.appearance = appearance
@@ -360,23 +479,63 @@ class MainWindow(QMainWindow):
 
     def _on_page_changed(self, index: int) -> None:
         page = self.page_stack.widget(index)
+        self._apply_explorer_navigation_style(page is self.explore_page)
         if page is self.home_page:
             self.home_page.refresh_data()
         elif page is self.review_page:
-            self.review_page.refresh_saved_games()
+            # Load once on first visit; the page keeps its widgets alive and
+            # refreshes itself after a completed review.
+            self.review_page.ensure_saved_games_loaded()
         elif page is self.database_page:
-            self.database_page.refresh()
+            self.database_page.ensure_loaded()
+        elif page is self.import_page:
+            self.import_page.ensure_loaded()
         elif page is self.training_page:
             self.training_page.refresh_quizzes()
         elif page is self.statistics_page:
-            self.statistics_page.refresh()
+            # Aggregations run off the Qt main thread so switching tabs never blocks.
+            self.statistics_page.refresh_async()
+        elif page is self.explore_page:
+            # First visit starts Explorer's corpus load asynchronously; later
+            # visits reuse the already-loaded results instead of re-querying.
+            self.explore_page.ensure_loaded()
+
+    def _apply_explorer_navigation_style(self, active: bool) -> None:
+        if active:
+            self.sidebar.setFixedWidth(82)
+            self.sidebar_brand_block.hide()
+            self.developer_contacts.set_collapsed(True)
+            self.developer_contacts.show()
+            self.sidebar_toggle_button.hide()
+            self._sidebar_layout.setContentsMargins(5, 8, 5, 8)
+            self._sidebar_layout.setSpacing(5)
+            self.navigation.setStyleSheet(
+                "QListWidget#MainNavigation::item:selected { "
+                "background:#302747; color:#f3f4fa; "
+                "border-left:4px solid #A78BFA; }"
+            )
+        else:
+            self.sidebar.setFixedWidth(56 if self._sidebar_collapsed else 228)
+            self.sidebar_brand_block.setVisible(not self._sidebar_collapsed)
+            self.developer_contacts.set_collapsed(self._sidebar_collapsed)
+            self.developer_contacts.setVisible(not self._sidebar_collapsed)
+            self.sidebar_toggle_button.show()
+            self._sidebar_layout.setContentsMargins(13, 10, 13, 10)
+            self._sidebar_layout.setSpacing(10)
+            self.navigation.setStyleSheet("")
+        for index, label in enumerate(self._navigation_labels):
+            item = self.navigation.item(index)
+            if item is not None:
+                item.setText("" if active else label)
+                item.setToolTip(label)
+                item.setData(Qt.ItemDataRole.AccessibleTextRole, label)
 
     def _on_quizzes_created(self, username: str, _count: int) -> None:
         self.training_page.refresh_quizzes(username)
         self.database_page.refresh()
         self.statistics_page.refresh()
         self.review_page.refresh_saved_games()
-        self.home_page.refresh_data()
+        self.home_page.invalidate_data()
 
     def _navigate(self, destination: str) -> None:
         row = self.navigation_rows.get(destination)
@@ -394,7 +553,7 @@ class MainWindow(QMainWindow):
 
     def _toggle_sidebar(self) -> None:
         self._sidebar_collapsed = not self._sidebar_collapsed
-        self.sidebar.setFixedWidth(56 if self._sidebar_collapsed else 212)
+        self.sidebar.setFixedWidth(56 if self._sidebar_collapsed else 228)
         self.sidebar_brand_block.setVisible(not self._sidebar_collapsed)
         self.sidebar_toggle_button.setText("»" if self._sidebar_collapsed else "«")
         self.developer_contacts.set_collapsed(self._sidebar_collapsed)
@@ -414,14 +573,56 @@ class MainWindow(QMainWindow):
         self.statistics_page.refresh()
         self.training_page.refresh_quizzes()
         self.import_page._refresh_games_table()
-        self.home_page.refresh_data()
+        self.home_page.invalidate_data()
 
     def _on_database_cleared(self) -> None:
         self.import_page._refresh()
         self.review_page.refresh_saved_games()
+        self.explore_page.refresh()
         self.training_page.refresh_quizzes()
         self.statistics_page.refresh()
-        self.home_page.refresh_data()
+        self.home_page.invalidate_data()
+
+    def _on_database_restored(self) -> None:
+        """Refresh pages after a backup was restored over the open database.
+
+        The shared connection was closed and reopened against the restored file,
+        so every page that cached rows must reload rather than trust its old
+        view. This mirrors the post-clear refresh, plus the Explorer page whose
+        corpus is replaced by the restored snapshot.
+        """
+        self.database_page.refresh()
+        self.import_page._refresh()
+        self.review_page.refresh_saved_games()
+        self.explore_page.refresh()
+        self.training_page.refresh_quizzes()
+        self.statistics_page.refresh()
+        self.home_page.invalidate_data()
+        self.statusBar().showMessage("Database restored from backup.", 10000)
+
+    def announce_interrupted_maintenance(self) -> None:
+        """Tell the user, non-intrusively, when a prior run was interrupted.
+
+        Read from the durable maintenance state before any worker touches the
+        database, so a run interrupted mid-build/mid-verify (a crashed or killed
+        process) is surfaced as a recoverable notice rather than silently
+        resumed. The state is rewound and the work redone the next time index
+        maintenance runs, so nothing is claimed as done prematurely.
+        """
+        state = self.database.migration_state()
+        if state in ("coverage_running", "index_building", "index_verifying", "publish_pending"):
+            self.statusBar().showMessage(
+                "A previous database maintenance run was interrupted. Your data "
+                "is safe; open Settings → Storage to resume it.",
+                15000,
+            )
+
+    def _on_database_updated(self) -> None:
+        """Refresh dependent pages after an in-place edit/delete of the database."""
+        self.review_page.refresh_saved_games()
+        self.training_page.refresh_quizzes()
+        self.statistics_page.refresh()
+        self.home_page.invalidate_data()
 
     def _on_practice_requested(self, quiz) -> None:
         self.training_page.load_quiz(quiz)
@@ -435,6 +636,20 @@ class MainWindow(QMainWindow):
         """Open a quiz's complete source game in Analysis, positioned at the quiz move."""
         try:
             self.analysis_page.load_pgn(pgn_text, navigate_to_ply=ply)
+            if orientation is not None:
+                self.analysis_page.board_widget.set_orientation(orientation)
+            self._navigate("analysis")
+        except Exception as exc:
+            QMessageBox.warning(self, "Could not open source game", str(exc))
+
+    def _on_open_explorer_position_in_analysis(
+        self, pgn_text: str, position_ply: int, orientation
+    ) -> None:
+        """Open an Explorer match at the exact position occurrence in its game."""
+        try:
+            self.analysis_page.load_pgn(
+                pgn_text, navigate_to_position=position_ply
+            )
             if orientation is not None:
                 self.analysis_page.board_widget.set_orientation(orientation)
             self._navigate("analysis")
@@ -478,16 +693,27 @@ class MainWindow(QMainWindow):
                 self._on_open_game_in_analysis(pgn_text, headers)
 
     def closeEvent(self, event) -> None:
-        if self.import_page.is_running() or self.training_page.is_generating():
+        if (
+            self.import_page.is_running()
+            or self.training_page.is_generating()
+            or self.settings_page.is_storage_busy()
+        ):
             self.import_page.cancel()
             self.training_page.cancel()
+            # A cancellable storage task stops before its next checkpoint; a
+            # restoration is allowed to reach its atomic conclusion rather than
+            # being interrupted mid-replacement.
+            self.settings_page.request_storage_cancel()
             self.statusBar().showMessage("Cancelling background work before exit…", 3000)
             QTimer.singleShot(150, self.close)
             event.ignore()
             return
+        self._stop_background_maintenance()
+        self.settings_page.shutdown_storage()
         self.analysis_page.close()
         self.review_page.close()
         self.import_page.close()
+        self.explore_page.close()
         self.training_page.close()
         super().closeEvent(event)
 
@@ -497,16 +723,62 @@ def database_path() -> Path:
     return base / "AtomicLab" / "atomic-lab.db"
 
 
+def _self_test_report_path(argv: list[str]) -> str | None:
+    """Return the report path when ``--self-test`` was requested, else ``None``.
+
+    ``--self-test`` runs the packaged storage self-test with no report file;
+    ``--self-test=PATH`` also writes a JSON report there. Any other argument -
+    including none - leaves the application on its normal startup path.
+    """
+    for argument in argv:
+        if argument == "--self-test":
+            return ""
+        if argument.startswith("--self-test="):
+            return argument.split("=", 1)[1]
+    return None
+
+
 def main() -> int:
+    # The packaged storage self-test short-circuits before Qt starts, so the
+    # frozen build can be verified headlessly (see ``storage/self_test.py``).
+    self_test_report = _self_test_report_path(sys.argv)
+    if self_test_report is not None:
+        return run_storage_self_test(self_test_report or None)
     app = QApplication(sys.argv)
     _icon_path = Path(__file__).resolve().parent / 'assets' / 'icon' / 'atomic-lab.ico'
     if hasattr(app, 'setWindowIcon'):
         app.setWindowIcon(QIcon(str(_icon_path)))
     load_application_fonts()
     app.setStyle("Fusion")
-    database = Database(database_path())
+    path = database_path()
+    # Read-only preflight: never open a writable handle (or enable WAL) for a
+    # database this build cannot safely migrate.
+    state = peek_database_state(path)
+    if state.readable and state.version is not None and state.version > SCHEMA_VERSION:
+        QMessageBox.critical(
+            None,
+            "Atomic Lab database error",
+            f"The database schema ({state.version}) is newer than this version of "
+            f"Atomic Lab supports ({SCHEMA_VERSION}). Please update Atomic Lab.",
+        )
+        return 1
+    if requires_protected_upgrade(state) and not MIGRATION_UPGRADE_ENABLED:
+        QMessageBox.critical(
+            None,
+            "Atomic Lab database error",
+            "This database needs an upgrade that is not yet enabled in this build. "
+            "Your data has not been modified.",
+        )
+        return 1
+    database = Database(path)
     try:
         database.migrate()
+        # Essential schema compatibility must be verified before normal startup;
+        # Explorer index maintenance is tracked separately and never blocks this.
+        if not database.schema_compatibility_ready():
+            raise RuntimeError(
+                "Database schema or migration metadata is not ready for startup."
+            )
     except Exception as exc:
         QMessageBox.critical(None, "Atomic Lab database error", str(exc))
         database.close()
@@ -515,6 +787,13 @@ def main() -> int:
     if hasattr(window, 'setWindowIcon'):
         window.setWindowIcon(app.windowIcon())
     window.show()
+    # Surface an interrupted prior maintenance run before any worker rewinds it,
+    # so the user is told their data is safe and the work will resume.
+    window.announce_interrupted_maintenance()
+    # Only now that the window is on screen does the durable Explorer coverage
+    # reconciliation start, on its own worker: a pre-v10 corpus is reconciled in
+    # the background instead of blocking startup.
+    window.start_background_maintenance()
     result = app.exec()
     database.close()
     return result

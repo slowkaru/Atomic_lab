@@ -37,7 +37,7 @@ class AsyncEngineService:
         self._lock = threading.Lock()
         self._request_id = 0
         self._current: AnalysisRequest | None = None
-        self._cache: OrderedDict[tuple[str, int, int, int], PositionAnalysis] = OrderedDict()
+        self._cache: OrderedDict[tuple[str, int, int | None, int, int, int, bool], PositionAnalysis] = OrderedDict()
 
     def _ensure_engine(self) -> UCIEngine:
         with self._lock:
@@ -46,8 +46,18 @@ class AsyncEngineService:
             return self._engine
 
     @staticmethod
-    def _cache_key(fen: str, settings: EngineSettings) -> tuple[str, int, int, int]:
-        return (fen, settings.depth, settings.movetime_ms, settings.multipv)
+    def _cache_key(
+        fen: str, settings: EngineSettings
+    ) -> tuple[str, int, int | None, int, int, int, bool]:
+        return (
+            fen,
+            settings.depth,
+            settings.movetime_ms,
+            settings.threads,
+            settings.hash_mb,
+            settings.multipv,
+            settings.auto_depth,
+        )
 
     def get_cached(self, fen: str, settings: EngineSettings = EngineSettings()) -> PositionAnalysis | None:
         key = self._cache_key(fen, settings)

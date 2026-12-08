@@ -30,10 +30,15 @@ class ArrowSpec:
     color: str | None = None
     alpha: int = 215
     width: float = 5.5
+    sources: tuple[str, ...] = ()
+    label: str = ""
+    rank: int | None = None
+    frequency: int | None = None
 
 
 class BoardWidget(QWidget):
     move_played = Signal(str)
+    navigation_requested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -44,8 +49,19 @@ class BoardWidget(QWidget):
         self.best_move: str | None = None
         self.secondary_move: str | None = None
         self.secondary_move_color: str = "#ed9b4b"
+        # A distinct BLUE arrow used in Training to reveal the engine's best move
+        # after the learner plays a good alternative. It is deliberately separate
+        # from the red threat arrows and the hint's best-move arrow so the three
+        # never share a colour.
+        self.best_move_arrow: str | None = None
+        self.best_move_arrow_color: str = "#2f6fed"
+        self.popular_arrows: list[ArrowSpec] = []
+        self.engine_arrows: list[ArrowSpec] = []
+        self.explorer_recommendation_arrows: list[ArrowSpec] = []
+        self._explorer_recommendations_active = False
         self.variation_arrows: list[ArrowSpec] = []
         self.threat_arrows: list[ArrowSpec] = []
+        self.explorer_navigation_enabled = False
         self.explosion_squares: tuple[chess.Square, ...] = ()
         self.last_move: tuple[chess.Square, chess.Square] | None = None
         self.interactive = True
@@ -168,6 +184,30 @@ class BoardWidget(QWidget):
         self.variation_arrows = list(arrows) if arrows else []
         self.update()
 
+    def set_popular_arrows(self, arrows: list[ArrowSpec] | None) -> None:
+        self.popular_arrows = list(arrows) if arrows else []
+        self.update()
+
+    def set_engine_arrows(self, arrows: list[ArrowSpec] | None) -> None:
+        self.engine_arrows = list(arrows) if arrows else []
+        self.update()
+
+    def set_explorer_recommendation_arrows(
+        self, arrows: list[ArrowSpec] | None
+    ) -> None:
+        self.explorer_recommendation_arrows = list(arrows) if arrows else []
+        self._explorer_recommendations_active = True
+        if self.explorer_recommendation_arrows:
+            self.setToolTip(
+                "\n".join(
+                    f"{arrow.uci}: {arrow.label or ', '.join(arrow.sources)}"
+                    for arrow in self.explorer_recommendation_arrows
+                )
+            )
+        else:
+            self.setToolTip("")
+        self.update()
+
     def set_threat_arrows(self, arrows: list[ArrowSpec] | None) -> None:
         self.threat_arrows = list(arrows) if arrows else []
         self.update()
@@ -175,6 +215,16 @@ class BoardWidget(QWidget):
     def set_secondary_arrow(self, uci: str | None, color: str = "#ed9b4b") -> None:
         self.secondary_move = uci
         self.secondary_move_color = color
+        self.update()
+
+    def set_best_move_arrow(self, uci: str | None, color: str = "#2f6fed") -> None:
+        """Blue arrow marking the engine's best move (Training good-alternative feedback).
+
+        Kept separate from :meth:`set_best_move` (the hint arrow) and the red
+        threat arrows so the engine's recommendation is visually distinct.
+        """
+        self.best_move_arrow = uci
+        self.best_move_arrow_color = color
         self.update()
 
     def set_hint_square(self, square: chess.Square | None) -> None:
@@ -233,6 +283,13 @@ class BoardWidget(QWidget):
     def square_center(self, square: chess.Square) -> QPointF:
         rect = self.square_rect(square)
         return rect.center()
+
+    def arrow_endpoints(self, move: chess.Move) -> tuple[QPointF, QPointF]:
+        """Return the exact rendered centers of an arrow's source and target squares."""
+        return (
+            self.square_center(move.from_square),
+            self.square_center(move.to_square),
+        )
 
     def _square_at(self, position: QPointF) -> chess.Square | None:
         x, y, size = self._geometry()
@@ -347,6 +404,17 @@ class BoardWidget(QWidget):
             self._reset_drag(clear_selection=True)
             event.accept()
             return
+        if self.explorer_navigation_enabled and event.modifiers() == Qt.KeyboardModifier.NoModifier:
+            navigation = {
+                Qt.Key.Key_Left: "previous",
+                Qt.Key.Key_Right: "next",
+                Qt.Key.Key_Home: "first",
+                Qt.Key.Key_End: "last",
+            }.get(event.key())
+            if navigation is not None:
+                self.navigation_requested.emit(navigation)
+                event.accept()
+                return
         super().keyPressEvent(event)
 
     def _draw_arrow(
@@ -358,8 +426,7 @@ class BoardWidget(QWidget):
         alpha: int = 215,
         width: float = 5.5,
     ) -> None:
-        start = self.square_center(source)
-        end = self.square_center(target)
+        start, end = self.arrow_endpoints(chess.Move(source, target))
         vector = end - start
         length = (vector.x() ** 2 + vector.y() ** 2) ** 0.5
         if length < 1:
@@ -469,14 +536,18 @@ class BoardWidget(QWidget):
             except ValueError:
                 pass
 
-        for spec in reversed(self.threat_arrows):
+        if self._explorer_recommendations_active:
+            recommendations = self.explorer_recommendation_arrows
+        else:
+            recommendations = self.popular_arrows
+        for spec in reversed(recommendations):
             try:
                 move = chess.Move.from_uci(spec.uci)
                 self._draw_arrow(
                     painter,
                     move.from_square,
                     move.to_square,
-                    color_hex=spec.color or "#d9534f",
+                    color_hex=spec.color or "#2F6FED",
                     alpha=spec.alpha,
                     width=spec.width,
                 )
@@ -501,6 +572,51 @@ class BoardWidget(QWidget):
             try:
                 move = chess.Move.from_uci(self.best_move)
                 self._draw_arrow(painter, move.from_square, move.to_square)
+            except ValueError:
+                pass
+
+        if not self._explorer_recommendations_active:
+            for spec in reversed(self.engine_arrows):
+                try:
+                    move = chess.Move.from_uci(spec.uci)
+                    self._draw_arrow(
+                        painter,
+                        move.from_square,
+                        move.to_square,
+                        color_hex=spec.color or "#20B66A",
+                        alpha=spec.alpha,
+                        width=spec.width,
+                    )
+                except ValueError:
+                    pass
+
+        for spec in reversed(self.threat_arrows):
+            try:
+                move = chess.Move.from_uci(spec.uci)
+                self._draw_arrow(
+                    painter,
+                    move.from_square,
+                    move.to_square,
+                    color_hex=spec.color or "#d9534f",
+                    alpha=spec.alpha,
+                    width=spec.width,
+                )
+            except ValueError:
+                pass
+
+        # Blue arrow marking the engine's best move after a good alternative. Drawn
+        # last so it stays visible over the red threat arrows when both are present.
+        if self.best_move_arrow:
+            try:
+                move = chess.Move.from_uci(self.best_move_arrow)
+                self._draw_arrow(
+                    painter,
+                    move.from_square,
+                    move.to_square,
+                    color_hex=self.best_move_arrow_color,
+                    alpha=225,
+                    width=6.0,
+                )
             except ValueError:
                 pass
 

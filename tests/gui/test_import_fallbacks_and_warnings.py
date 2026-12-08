@@ -1,6 +1,14 @@
-"""Headless regression tests for the import fallbacks and warning UI.
+"""Headless regression tests for the import UI fallbacks, notices and warnings.
 
-Covers:
+Covers the temporary withdrawal of *automated* Chess.com importing:
+
+* Chess.com is no longer offered as a selectable automated import source.
+* The "Chess.com manual import" informational notice is displayed.
+* Lichess remains selectable and the automated import probe still runs.
+* The manual PGN importer is available and reliably imports a real Chess.com
+  Atomic PGN (with metadata preserved), rejecting Standard Chess with an
+  explanation.
+* Existing Chess.com database records remain accessible.
 * Chess.com "Open in Game Review" shows the under-development notice and offers
   the Analysis workaround instead of faking a successful Game Review open.
 * The Settings LLM AI section shows the experimental-feature warning.
@@ -22,6 +30,8 @@ from atomic_lab.gui.settings_page import SettingsPage
 from atomic_lab.storage.database import Database
 from atomic_lab.storage.repositories import ImportRepository
 
+from tests.review.test_pgn_atomic_regression import REAL_CHESSCOM_ATOMIC_PGN
+
 
 def _store_chesscom_game(database: Database, tmp_path: Path) -> None:
     imports = ImportRepository(database)
@@ -35,6 +45,22 @@ def _store_chesscom_game(database: Database, tmp_path: Path) -> None:
     from atomic_lab.importing.pgn_importer import store_atomic_game
 
     store_atomic_game(game, imports, job_id=job_id, source_kind="chesscom_api")
+
+
+def _patch_message_boxes(monkeypatch) -> dict[str, list[tuple]]:
+    """Capture (non-blocking) message boxes emitted by the import page."""
+    calls: dict[str, list[tuple]] = {"information": [], "warning": []}
+    monkeypatch.setattr(
+        ip_mod.QMessageBox,
+        "information",
+        lambda *a, **k: calls["information"].append(a) or QMessageBox.StandardButton.Ok,
+    )
+    monkeypatch.setattr(
+        ip_mod.QMessageBox,
+        "warning",
+        lambda *a, **k: calls["warning"].append(a) or QMessageBox.StandardButton.Ok,
+    )
+    return calls
 
 
 class _FakeButton:
@@ -132,22 +158,202 @@ _CHESSCOM_PGN4 = """[GameNr "113793474"]
 2. h5-h6 .. g10-g8
 """
 
+_STANDARD_CHESS_PGN = (
+    '[Event "Live Chess"]\n[Site "Chess.com"]\n[White "Alice"]\n'
+    '[Black "Bob"]\n[Result "1-0"]\n[Variant "Standard"]\n\n1. e4 e5 2. Nf3 Nc6 1-0\n'
+)
 
-def test_games_import_shows_chesscom_badge(qtbot, tmp_path: Path) -> None:
-    with Database(tmp_path / "badge.db") as database:
+_ILLEGAL_MOVE_PGN = """[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+[Variant "Atomic"]
+
+1. e4 e5 2. Kd8 1-0
+"""
+
+
+def test_chesscom_is_not_an_automated_import_source(qtbot, tmp_path: Path) -> None:
+    """Chess.com must no longer be selectable as an automated import source."""
+    with Database(tmp_path / "no_cc_source.db") as database:
         database.migrate()
         page = ImportPage(database)
         qtbot.addWidget(page)
 
-        # Lichess (default) hides the Chess.com warning badge.
         assert page.api_source.currentText() == "Lichess"
-        assert page.chesscom_badge.isHidden()
+        assert page.api_source.count() == 1
+        assert page.api_source.findText("Chess.com") == -1
+        page.close()
 
-        page.api_source.setCurrentText("Chess.com")
-        assert not page.chesscom_badge.isHidden(), "Chess.com import warning badge should appear"
 
-        page.api_source.setCurrentText("Lichess")
-        assert page.chesscom_badge.isHidden()
+def test_games_import_shows_chesscom_manual_import_notice(qtbot, tmp_path: Path) -> None:
+    """The Chess.com limitation notice must be displayed and worded as guidance."""
+    with Database(tmp_path / "notice.db") as database:
+        database.migrate()
+        page = ImportPage(database)
+        qtbot.addWidget(page)
+
+        assert not page.chesscom_notice.isHidden(), "Chess.com notice must be visible"
+        text = page.chesscom_notice.text()
+        assert "Chess.com manual import" in text
+        assert "temporarily unavailable" in text.lower()
+        # It is guidance, not a claim that Chess.com games are unsupported.
+        assert "manual PGN importer" in text
+        page.close()
+
+
+def test_lichess_import_remains_selectable_and_starts(qtbot, tmp_path: Path, monkeypatch) -> None:
+    """Selecting Lichess must start the normal import probe, not a blocking warning."""
+    warnings: list[tuple] = []
+
+    class _FakePool:
+        @staticmethod
+        def globalInstance():
+            return _FakePool()
+
+        def start(self, _worker) -> None:  # never actually run the probe
+            pass
+
+    monkeypatch.setattr(ip_mod, "QThreadPool", _FakePool)
+    monkeypatch.setattr(
+        ip_mod.QMessageBox, "warning", lambda *a, **k: warnings.append(a) or QMessageBox.StandardButton.No
+    )
+
+    with Database(tmp_path / "lichess_block.db") as database:
+        database.migrate()
+        page = ImportPage(database)
+        qtbot.addWidget(page)
+        assert page.api_source.currentText() == "Lichess"
+        page.username_edit.setText("someone")
+
+        page._start_api()
+
+        assert warnings == [], "Lichess import must not raise a blocking warning"
+        assert page.is_running() is True
+        assert "Lichess" in page.status_label.text()
+        page._cancel()
+        page.close()
+
+
+def test_manual_pgn_import_is_available(qtbot, tmp_path: Path) -> None:
+    with Database(tmp_path / "manual_available.db") as database:
+        database.migrate()
+        page = ImportPage(database)
+        qtbot.addWidget(page)
+
+        assert not page.manual_import_button.isHidden()
+        assert page.manual_import_button.isEnabled()
+        assert not page.manual_pgn_edit.isHidden()
+        page.close()
+
+
+def test_manual_chesscom_atomic_pgn_imports_with_metadata(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    """A real Chess.com Atomic PGN must import manually, preserving metadata."""
+    calls = _patch_message_boxes(monkeypatch)
+
+    with Database(tmp_path / "manual_cc.db") as database:
+        database.migrate()
+        page = ImportPage(database)
+        qtbot.addWidget(page)
+
+        page.manual_pgn_edit.setPlainText(REAL_CHESSCOM_ATOMIC_PGN)
+        page._start_manual_pgn()
+
+        repository = ImportRepository(database)
+        games = repository.list_imported_games(limit=10)
+        assert len(games) == 1, "the Chess.com Atomic PGN should import exactly once"
+        game = games[0]
+        assert game.source_kind == "manual_pgn"
+        # Player names, ratings and time control are preserved.
+        assert game.white == "slowkaro"
+        assert game.black == "chichenplayschess"
+        assert game.white_elo == "2012"
+        assert game.black_elo == "1524"
+        assert game.time_control == "10+0"
+        assert game.pgn is not None and "StartFen4" in game.pgn
+        assert "Imported 1 game" in page.status_label.text()
+        assert calls["warning"] == []
+        page.close()
+
+
+def test_manual_import_rejects_standard_chess_with_reason(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    """Standard Chess must never be silently imported as Atomic."""
+    calls = _patch_message_boxes(monkeypatch)
+
+    with Database(tmp_path / "manual_standard.db") as database:
+        database.migrate()
+        page = ImportPage(database)
+        qtbot.addWidget(page)
+
+        page.manual_pgn_edit.setPlainText(_STANDARD_CHESS_PGN)
+        page._start_manual_pgn()
+
+        assert ImportRepository(database).list_imported_games(limit=10) == []
+        assert page.status_label.text().startswith("Manual PGN import failed")
+        assert calls["warning"], "an explanation must be shown"
+        message = calls["warning"][0][2]
+        assert "No game was imported" in message
+        assert "Atomic" in message
+        page.close()
+
+
+def test_manual_import_reports_invalid_pgn_reason(qtbot, tmp_path: Path, monkeypatch) -> None:
+    calls = _patch_message_boxes(monkeypatch)
+
+    with Database(tmp_path / "manual_invalid.db") as database:
+        database.migrate()
+        page = ImportPage(database)
+        qtbot.addWidget(page)
+
+        page.manual_pgn_edit.setPlainText(_ILLEGAL_MOVE_PGN)
+        page._start_manual_pgn()
+
+        assert ImportRepository(database).list_imported_games(limit=10) == []
+        assert calls["warning"], "an explanation must be shown for an invalid PGN"
+        assert "No game was imported" in calls["warning"][0][2]
+        page.close()
+
+
+def test_manual_import_empty_input_warns_without_importing(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    calls = _patch_message_boxes(monkeypatch)
+
+    with Database(tmp_path / "manual_empty.db") as database:
+        database.migrate()
+        page = ImportPage(database)
+        qtbot.addWidget(page)
+
+        page.manual_pgn_edit.setPlainText("   ")
+        page._start_manual_pgn()
+
+        assert ImportRepository(database).list_imported_games(limit=10) == []
+        assert calls["warning"], "empty input must be reported"
+        assert "Paste a PGN" in calls["warning"][0][2]
+        page.close()
+
+
+def test_existing_chesscom_records_remain_accessible(qtbot, tmp_path: Path) -> None:
+    """Previously imported Chess.com games must stay in the database and UI."""
+    with Database(tmp_path / "existing_cc.db") as database:
+        database.migrate()
+        _store_chesscom_game(database, tmp_path)
+        page = ImportPage(database)
+        qtbot.addWidget(page)
+
+        games = ImportRepository(database).list_imported_games(limit=10)
+        assert len(games) == 1
+        assert games[0].source_kind == "chesscom_api"
+        assert games[0].white == "Alice"
+        # The record is still listed in the Imported Games table (chesscom_api label).
+        labels = [
+            page.games_table.item(row, 0).text()
+            for row in range(page.games_table.rowCount())
+        ]
+        assert any("Alice" in text for text in labels)
         page.close()
 
 

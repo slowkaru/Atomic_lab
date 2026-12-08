@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 
@@ -40,6 +41,21 @@ class MoveAnalysisRecord:
     player_username: str | None = None
     account_source: str | None = None
     is_main_player: int = 0
+
+
+@dataclass(frozen=True)
+class PlayerMistakeRow:
+    """A stored mistake joined with the colour the player had and the source game.
+
+    Returned by :meth:`MoveRepository.mistakes_by_username` so a single indexed
+    query can serve quiz generation without a per-game query round-trip.
+    """
+
+    move: MoveAnalysisRecord
+    player_color: str
+    source_white: str | None
+    source_black: str | None
+    source_result: str | None
 
 
 @dataclass(frozen=True)
@@ -92,6 +108,57 @@ class StatisticsSummary:
 
 
 @dataclass(frozen=True)
+class ResultTally:
+    """Wins/losses/draws for a set of games from one player's perspective."""
+
+    games: int = 0
+    wins: int = 0
+    losses: int = 0
+    draws: int = 0
+
+    @property
+    def win_rate(self) -> float:
+        """Share of games won, as a percentage of the tally's games."""
+        return round(self.wins * 100.0 / self.games, 1) if self.games else 0.0
+
+    @property
+    def score_percent(self) -> float:
+        """Chess score (win = 1, draw = 0.5), as a percentage."""
+        if not self.games:
+            return 0.0
+        return round((self.wins + self.draws * 0.5) * 100.0 / self.games, 1)
+
+
+@dataclass(frozen=True)
+class BreakdownEntry:
+    """A labelled result tally used for platform/opponent/period breakdowns."""
+
+    label: str
+    tally: ResultTally
+
+
+@dataclass(frozen=True)
+class GamePerformance:
+    """Result statistics derived from the stored imported-game records.
+
+    ``configured`` is False when no player account is available, in which case
+    only the game-independent breakdowns (platform, variant) are meaningful and
+    the player-scoped tallies are empty rather than invented.
+    """
+
+    configured: bool
+    username: str | None
+    variant: str | None
+    overall: ResultTally
+    as_white: ResultTally
+    as_black: ResultTally
+    by_platform: tuple[BreakdownEntry, ...]
+    by_opponent: tuple[BreakdownEntry, ...]
+    by_period: tuple[BreakdownEntry, ...]
+    variants: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class QuizRecord:
     id: int
     created_at: str
@@ -111,6 +178,8 @@ class QuizRecord:
     source_result: str | None
     engine_data: str | None
     mistake_category: str | None = None
+    completed_at: str | None = None
+    puzzle_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -159,6 +228,7 @@ class ImportedGameRecord:
     time_control: str | None = None
     site: str | None = None
     date_played: str | None = None
+    explorer_indexed: int = 0
 
 
 @dataclass(frozen=True)
@@ -207,6 +277,10 @@ def _display_date(date_played: object, played_at: object, created_at: object) ->
     return None
 
 
+MOVE_CLASSIFICATIONS: tuple[str, ...] = ("best", "good", "inaccuracy", "mistake", "blunder")
+VALID_RESULTS: frozenset[str] = frozenset({"1-0", "0-1", "1/2-1/2", "*"})
+
+
 class GameRepository:
     def __init__(self, database: Database) -> None:
         self.database = database
@@ -233,6 +307,48 @@ class GameRepository:
     def update_pgn(self, game_id: int, pgn: str) -> None:
         with self.database.transaction() as connection:
             connection.execute("UPDATE games SET pgn = ? WHERE id = ?", (pgn, game_id))
+
+    def update(
+        self,
+        game_id: int,
+        *,
+        white: str | None = None,
+        black: str | None = None,
+        result: str | None = None,
+        pgn: str | None = None,
+    ) -> bool:
+        """Edit a stored game's metadata and/or PGN in a single transaction.
+
+        Only the supplied fields change, and the whole edit is committed
+        atomically so a validation error can never leave a partial update. The
+        result string is validated against the accepted Atomic result codes.
+        Returns True when a row was updated.
+        """
+        assignments: list[str] = []
+        params: list[object] = []
+        if white is not None:
+            assignments.append("white = ?")
+            params.append(white.strip())
+        if black is not None:
+            assignments.append("black = ?")
+            params.append(black.strip())
+        if result is not None:
+            normalized = result.strip()
+            if normalized not in VALID_RESULTS:
+                raise ValueError(f"Invalid result code: {result!r}")
+            assignments.append("result = ?")
+            params.append(normalized)
+        if pgn is not None:
+            assignments.append("pgn = ?")
+            params.append(pgn)
+        if not assignments:
+            return False
+        params.append(game_id)
+        with self.database.transaction() as connection:
+            cursor = connection.execute(
+                f"UPDATE games SET {', '.join(assignments)} WHERE id = ?", params
+            )
+            return cursor.rowcount > 0
 
     def delete(self, game_id: int) -> None:
         with self.database.transaction() as connection:
@@ -396,7 +512,13 @@ class ImportRepository:
                     date_played,
                 ),
             )
-            return int(cursor.lastrowid) if cursor.rowcount else None
+            if not cursor.rowcount:
+                return None
+            game_id = int(cursor.lastrowid)
+            from atomic_lab.storage.explorer import ExplorerRepository
+
+            ExplorerRepository.mark_game_added(connection, game_id)
+            return game_id
 
     def add_game_with_positions(
         self,
@@ -412,11 +534,13 @@ class ImportRepository:
         pgn_hash: str,
         positions: list[tuple[int, str, str]],
         pgn: str | None = None,
+        explorer_history_known: bool = True,
         white_elo: str | None = None,
         black_elo: str | None = None,
         time_control: str | None = None,
         site: str | None = None,
         date_played: str | None = None,
+        bump_generation: bool = True,
     ) -> tuple[int | None, int]:
         with self.database.transaction() as connection:
             cursor = connection.execute(
@@ -445,10 +569,19 @@ class ImportRepository:
                     date_played,
                 ),
             )
-            if not cursor.rowcount:
-                return None, 0
-            game_id = int(cursor.lastrowid)
-            if positions:
+            is_new = bool(cursor.rowcount)
+            if is_new:
+                game_id = int(cursor.lastrowid)
+            else:
+                existing = connection.execute(
+                    "SELECT id FROM imported_games WHERE pgn_hash = ?",
+                    (pgn_hash,),
+                ).fetchone()
+                if existing is None:
+                    return None, 0
+                game_id = int(existing["id"])
+            added_positions = 0
+            if positions and is_new:
                 position_cursor = connection.executemany(
                     """
                     INSERT OR IGNORE INTO imported_positions(game_id, ply, fen, played_move, result)
@@ -459,8 +592,37 @@ class ImportRepository:
                         for ply, fen, move in positions
                     ],
                 )
-                return game_id, int(position_cursor.rowcount)
-            return game_id, 0
+                added_positions = int(position_cursor.rowcount)
+            if positions:
+                from atomic_lab.storage.explorer import ExplorerRepository
+
+                ExplorerRepository(self.database).index_game(
+                    game_id,
+                    result,
+                    positions,
+                    history_known=explorer_history_known,
+                    connection=connection,
+                    bump_generation=bump_generation,
+                )
+            elif is_new:
+                from atomic_lab.storage.explorer import ExplorerRepository
+
+                ExplorerRepository.mark_game_added(
+                    connection, game_id, bump_generation=bump_generation
+                )
+            return (game_id if is_new else None), added_positions
+
+    def bump_explorer_generation(self) -> None:
+        """Invalidate Explorer caches once, at a bulk-import batch boundary.
+
+        Bulk importers store each game with ``bump_generation=False`` and call this
+        per batch so the 128-entry Explorer result cache is invalidated a handful
+        of times per import instead of once per stored game.
+        """
+        from atomic_lab.storage.explorer import ExplorerRepository
+
+        with self.database.transaction() as connection:
+            ExplorerRepository.bump_generation(connection)
 
     def add_position(
         self,
@@ -583,13 +745,11 @@ class ImportRepository:
                 (analyzed_game_id, imported_game_id),
             )
 
-    def list_imported_games(
-        self,
-        *,
-        username: str | None = None,
-        source_kind: str | None = None,
-        limit: int = 12_000,
-    ) -> list[ImportedGameRecord]:
+    @staticmethod
+    def _imported_game_filters(
+        username: str | None,
+        source_kind: str | None,
+    ) -> tuple[str, list[object]]:
         clauses: list[str] = []
         params: list[object] = []
         if username and username.strip():
@@ -600,11 +760,66 @@ class ImportRepository:
             clauses.append("source_kind = ?")
             params.append(source_kind.strip())
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        return where, params
+
+    # The listing projection omits the (potentially large) PGN text when it is
+    # not needed: callers can then fetch an individual game's PGN only when it is
+    # actually opened.
+    _GAME_LIST_COLUMNS = (
+        "id, job_id, source_kind, source_game_id, white, black, result, variant, "
+        "played_at, pgn_hash, created_at, analyzed_game_id, white_elo, black_elo, "
+        "time_control, site, date_played"
+    )
+
+    def count_imported_games(
+        self,
+        *,
+        username: str | None = None,
+        source_kind: str | None = None,
+    ) -> int:
+        where, params = self._imported_game_filters(username, source_kind)
+        row = self.database.connection.execute(
+            f"SELECT COUNT(*) FROM imported_games {where}", params
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def list_imported_games(
+        self,
+        *,
+        username: str | None = None,
+        source_kind: str | None = None,
+        limit: int = 12_000,
+        after: tuple[int, int] | None = None,
+        include_pgn: bool = True,
+    ) -> list[ImportedGameRecord]:
+        """List imported games, newest first.
+
+        ``after`` enables cursor (keyset) pagination: pass the ``(played_at, id)``
+        key of the last row already displayed to fetch the next page without
+        re-scanning earlier rows. This keeps deep pagination cheap on very large
+        corpora and avoids offset-based ``O(offset)`` scans.
+
+        Set ``include_pgn=False`` for bulk listings that never render the PGN
+        text; the resulting records carry ``pgn=None`` and can be hydrated on
+        demand with :meth:`get_imported_game`.
+        """
+        where, params = self._imported_game_filters(username, source_kind)
+        if after is not None:
+            after_key, after_id = int(after[0]), int(after[1])
+            cursor_clause = (
+                "WHERE (COALESCE(played_at, 0) < ? OR (COALESCE(played_at, 0) = ? AND id < ?))"
+                if not where
+                else "AND (COALESCE(played_at, 0) < ? OR (COALESCE(played_at, 0) = ? AND id < ?))"
+            )
+            params.extend([after_key, after_key, after_id])
+        else:
+            cursor_clause = ""
+        columns = self._GAME_LIST_COLUMNS if not include_pgn else "*"
         params.append(limit)
         rows = self.database.connection.execute(
             f"""
-            SELECT * FROM imported_games
-            {where}
+            SELECT {columns} FROM imported_games
+            {where} {cursor_clause}
             ORDER BY COALESCE(played_at, 0) DESC, id DESC
             LIMIT ?
             """,
@@ -725,48 +940,63 @@ class MoveRepository:
                     is_main_player,
                 ),
             )
-            return int(cursor.lastrowid)
+            row = connection.execute(
+                "SELECT id FROM move_analyses WHERE game_id = ? AND ply = ?",
+                (game_id, ply),
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("Failed to retrieve saved move analysis")
+            return int(row["id"])
 
     def reclassify_player_accounts(
         self,
         lichess_username: str,
         chesscom_username: str,
     ) -> int:
-        main_names = {
-            name.strip().lower()
-            for name in (lichess_username, chesscom_username)
-            if name and name.strip()
-        }
-        rows = self.database.connection.execute(
-            """
-            SELECT m.id, m.ply, g.white, g.black, g.source, g.pgn
-            FROM move_analyses m
-            JOIN games g ON g.id = m.game_id
-            """
-        ).fetchall()
-        updates: list[tuple[str | None, str, int, int]] = []
-        for row in rows:
-            player_name = str(row["white"] if int(row["ply"]) % 2 == 1 else row["black"]).strip()
-            pgn_lower = str(row["pgn"] or "").lower()
-            source = str(row["source"] or "").lower()
-            if "chess.com" in pgn_lower or "chesscom" in source:
-                account_source = "chesscom"
-            elif "lichess" in pgn_lower or "lichess" in source:
-                account_source = "lichess"
-            else:
-                account_source = source or "local"
-            is_main = 1 if (player_name and player_name.lower() in main_names) else 0
-            updates.append((player_name or None, account_source, is_main, int(row["id"])))
-        with self.database.transaction() as connection:
-            connection.executemany(
-                """
-                UPDATE move_analyses
-                SET player_username = ?, account_source = ?, is_main_player = ?
-                WHERE id = ?
-                """,
-                updates,
+        """Recompute the stored player attribution on every analysed move.
+
+        The whole pass is expressed as one ``UPDATE ... FROM`` so a corpus with
+        hundreds of thousands of analysed moves is re-attributed inside SQLite
+        instead of being materialised row by row in Python. Returns the number
+        of analysed moves the statement touched.
+        """
+        main_names = sorted(
+            {
+                name.strip().lower()
+                for name in (lichess_username, chesscom_username)
+                if name and name.strip()
+            }
+        )
+        player_name = "CASE WHEN m.ply % 2 = 1 THEN g.white ELSE g.black END"
+        if main_names:
+            placeholders = ", ".join("?" for _ in main_names)
+            is_main = (
+                f"CASE WHEN NULLIF(TRIM({player_name}), '') IS NOT NULL"
+                f" AND LOWER(TRIM({player_name})) IN ({placeholders}) THEN 1 ELSE 0 END"
             )
-        return len(updates)
+        else:
+            is_main = "0"
+        with self.database.transaction() as connection:
+            cursor = connection.execute(
+                f"""
+                UPDATE move_analyses AS m
+                SET player_username = NULLIF(TRIM({player_name}), ''),
+                    account_source = CASE
+                        WHEN INSTR(LOWER(COALESCE(g.pgn, '')), 'chess.com') > 0
+                             OR INSTR(LOWER(COALESCE(g.source, '')), 'chesscom') > 0
+                            THEN 'chesscom'
+                        WHEN INSTR(LOWER(COALESCE(g.pgn, '')), 'lichess') > 0
+                             OR INSTR(LOWER(COALESCE(g.source, '')), 'lichess') > 0
+                            THEN 'lichess'
+                        ELSE COALESCE(NULLIF(LOWER(COALESCE(g.source, '')), ''), 'local')
+                    END,
+                    is_main_player = {is_main}
+                FROM games AS g
+                WHERE g.id = m.game_id
+                """,
+                tuple(main_names),
+            )
+            return cursor.rowcount if cursor.rowcount is not None else 0
 
     def for_game(self, game_id: int) -> list[MoveAnalysisRecord]:
         rows = self.database.connection.execute(
@@ -789,6 +1019,7 @@ class MoveRepository:
         game_id: int | None = None,
         is_main_player: int | None = None,
         player_username: str | None = None,
+        text: str | None = None,
     ) -> list[MoveAnalysisRecord]:
         query = "SELECT * FROM move_analyses WHERE 1 = 1"
         params: list[object] = []
@@ -807,10 +1038,69 @@ class MoveRepository:
         if player_username is not None and player_username.strip():
             query += " AND LOWER(COALESCE(player_username, '')) = ?"
             params.append(player_username.strip().lower())
+        if text is not None and text.strip():
+            like = f"%{text.strip().lower()}%"
+            query += (
+                " AND (LOWER(move_uci) LIKE ?"
+                " OR LOWER(best_move) LIKE ?"
+                " OR LOWER(COALESCE(san, '')) LIKE ?"
+                " OR LOWER(COALESCE(player_username, '')) LIKE ?"
+                " OR LOWER(COALESCE(mistake_category, '')) LIKE ?"
+                " OR LOWER(position_fen) LIKE ?)"
+            )
+            params.extend([like] * 6)
         query += " ORDER BY id DESC LIMIT ?"
         params.append(limit)
         rows = self.database.connection.execute(query, params).fetchall()
         return [MoveAnalysisRecord(**dict(row)) for row in rows]
+
+    def update_annotations(
+        self,
+        move_id: int,
+        *,
+        classification: str | None = None,
+        mistake_category: str | None = None,
+        explanation: str | None = None,
+    ) -> bool:
+        """Edit a stored mistake's annotations inside one transaction.
+
+        Only the supplied fields change. ``classification`` is validated against
+        the known set so an unknown value can never be persisted, and an empty
+        category clears it. Returns True when a row was updated.
+        """
+        assignments: list[str] = []
+        params: list[object] = []
+        if classification is not None:
+            if classification not in MOVE_CLASSIFICATIONS:
+                raise ValueError(f"Unknown classification: {classification!r}")
+            assignments.append("classification = ?")
+            params.append(classification)
+        if mistake_category is not None:
+            assignments.append("mistake_category = ?")
+            params.append(mistake_category.strip() or None)
+        if explanation is not None:
+            assignments.append("explanation = ?")
+            params.append(explanation)
+        if not assignments:
+            return False
+        params.append(move_id)
+        with self.database.transaction() as connection:
+            cursor = connection.execute(
+                f"UPDATE move_analyses SET {', '.join(assignments)} WHERE id = ?", params
+            )
+            return cursor.rowcount > 0
+
+    def delete(self, move_id: int) -> bool:
+        """Delete one mistake record.
+
+        Dependent quizzes keep working: foreign keys set their ``source_move_id``
+        to NULL (and cascade any attempt rows), so no dangling reference or
+        orphaned statistics survive the delete. Returns True when a row was
+        removed.
+        """
+        with self.database.transaction() as connection:
+            cursor = connection.execute("DELETE FROM move_analyses WHERE id = ?", (move_id,))
+            return cursor.rowcount > 0
 
     def distinct_mistake_players(self, *, is_main_player: int | None = None) -> list[str]:
         query = """
@@ -831,6 +1121,7 @@ class MoveRepository:
         min_count: int = 2,
         *,
         is_main_player: int | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> list[CategoryCount]:
         query = """
             SELECT mistake_category AS category, COUNT(*) AS count
@@ -848,7 +1139,8 @@ class MoveRepository:
             ORDER BY count DESC, category ASC
         """
         params.append(min_count)
-        rows = self.database.connection.execute(query, params).fetchall()
+        db_connection = connection if connection is not None else self.database.connection
+        rows = db_connection.execute(query, params).fetchall()
         return [CategoryCount(category=row["category"], count=int(row["count"])) for row in rows]
 
     def training_candidates(
@@ -899,14 +1191,96 @@ class MoveRepository:
         ).fetchall()
         return [MoveAnalysisRecord(**dict(row)) for row in rows]
 
-    def recent_mistakes(self, limit: int = 3) -> list[RecentMistake]:
+    def mistakes_by_username(
+        self,
+        username: str,
+        *,
+        color: str | None = None,
+        game_window: int = 10_000,
+        mistake_limit: int = 2_000,
+    ) -> list[PlayerMistakeRow]:
+        """Return a player's mistakes across their most recent games in one query.
+
+        The per-game ``mistakes_by_player_color`` loop is replaced by a single
+        indexed join over ``games`` so quiz generation never issues one query per
+        game (the previous N+1 pattern). ``game_window`` bounds the recency window
+        to the most recent games by id, and ``mistake_limit`` bounds the rows
+        pulled back, keeping memory flat regardless of corpus size.
+
+        Rows are ordered by ``eval_loss`` descending (the same ordering the caller
+        previously produced in Python), then by game id descending and ply
+        ascending to keep tie-breaks deterministic. ``color`` restricts the result
+        to mistakes made as ``'white'`` or ``'black'``. When a player faced
+        themselves (both names match) only the White moves are returned, matching
+        the previous White-priority behaviour.
+        """
+        normalized = username.strip().lower()
+        if not normalized:
+            return []
+        recent_clause = (
+            "g.id >= (SELECT MIN(id) FROM "
+            "(SELECT id FROM games ORDER BY id DESC LIMIT :game_window))"
+        )
+        if color == "white":
+            parity_clause = "LOWER(TRIM(g.white)) = :username AND m.ply % 2 = 1"
+        elif color == "black":
+            parity_clause = "LOWER(TRIM(g.black)) = :username AND m.ply % 2 = 0"
+        else:
+            parity_clause = (
+                "(LOWER(TRIM(g.white)) = :username AND m.ply % 2 = 1)"
+                " OR (LOWER(TRIM(g.black)) = :username AND m.ply % 2 = 0"
+                " AND LOWER(TRIM(g.white)) <> :username)"
+            )
+        rows = self.database.connection.execute(
+            f"""
+            SELECT m.*, g.white AS source_white, g.black AS source_black,
+                   g.result AS source_result
+            FROM move_analyses AS m
+            JOIN games AS g ON g.id = m.game_id
+            WHERE m.classification IN ('inaccuracy', 'mistake', 'blunder')
+              AND {recent_clause}
+              AND ({parity_clause})
+            ORDER BY m.eval_loss DESC, g.id DESC, m.ply ASC
+            LIMIT :mistake_limit
+            """,
+            {
+                "username": normalized,
+                "game_window": int(game_window),
+                "mistake_limit": int(mistake_limit),
+            },
+        ).fetchall()
+        results: list[PlayerMistakeRow] = []
+        for row in rows:
+            data = dict(row)
+            source_white = data.pop("source_white")
+            source_black = data.pop("source_black")
+            source_result = data.pop("source_result")
+            move = MoveAnalysisRecord(**data)
+            results.append(
+                PlayerMistakeRow(
+                    move=move,
+                    player_color="white" if move.ply % 2 == 1 else "black",
+                    source_white=source_white,
+                    source_black=source_black,
+                    source_result=source_result,
+                )
+            )
+        return results
+
+    def recent_mistakes(
+        self,
+        limit: int = 3,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> list[RecentMistake]:
         """Return the most recently stored mistakes with their source-game context.
 
         The opponent is derived from the ply parity (odd plies are White moves),
         and the opponent rating is taken from the linked imported game when the
         account/game metadata makes it available.
         """
-        rows = self.database.connection.execute(
+        db_connection = connection if connection is not None else self.database.connection
+        rows = db_connection.execute(
             """
             SELECT m.game_id, m.ply, m.position_fen, m.san, m.classification,
                    m.eval_loss, m.is_main_player,
@@ -1011,23 +1385,32 @@ class StatisticsRepository:
             improvement=improvement,
         )
 
-    def analyzed_game_count(self) -> int:
+    def analyzed_game_count(
+        self, *, connection: sqlite3.Connection | None = None
+    ) -> int:
         """Number of distinct games that have at least one stored move analysis."""
-        row = self.database.connection.execute(
+        db_connection = connection if connection is not None else self.database.connection
+        row = db_connection.execute(
             "SELECT COUNT(DISTINCT game_id) FROM move_analyses"
         ).fetchone()
         return int(row[0])
 
-    def quiz_totals(self) -> tuple[int, int]:
+    def quiz_totals(
+        self, *, connection: sqlite3.Connection | None = None
+    ) -> tuple[int, int]:
         """Return ``(attempts, correct)`` across all stored quiz attempts."""
-        row = self.database.connection.execute(
+        db_connection = connection if connection is not None else self.database.connection
+        row = db_connection.execute(
             "SELECT COUNT(*), COALESCE(SUM(correct), 0) FROM quiz_attempts"
         ).fetchone()
         return int(row[0]), int(row[1])
 
-    def quiz_accuracy_history(self) -> tuple[AccuracyPoint, ...]:
+    def quiz_accuracy_history(
+        self, *, connection: sqlite3.Connection | None = None
+    ) -> tuple[AccuracyPoint, ...]:
         """Daily accuracy derived from real quiz attempts."""
-        rows = self.database.connection.execute(
+        db_connection = connection if connection is not None else self.database.connection
+        rows = db_connection.execute(
             """
             SELECT DATE(created_at) AS day, AVG(correct) * 100.0 AS accuracy
             FROM quiz_attempts
@@ -1040,10 +1423,13 @@ class StatisticsRepository:
             for row in rows
         )
 
-    def classification_counts(self) -> dict[str, int]:
+    def classification_counts(
+        self, *, connection: sqlite3.Connection | None = None
+    ) -> dict[str, int]:
         """Counts of stored blunders, mistakes and inaccuracies."""
         counts = {"blunder": 0, "mistake": 0, "inaccuracy": 0}
-        rows = self.database.connection.execute(
+        db_connection = connection if connection is not None else self.database.connection
+        rows = db_connection.execute(
             """
             SELECT classification, COUNT(*) AS amount
             FROM move_analyses
@@ -1057,21 +1443,32 @@ class StatisticsRepository:
                 counts[key] = int(row["amount"])
         return counts
 
-    def activity_streak(self) -> int:
-        """Consecutive days (ending today or yesterday) with stored move analysis."""
-        rows = self.database.connection.execute(
-            "SELECT DISTINCT created_at FROM move_analyses ORDER BY created_at DESC"
+    def activity_streak(
+        self, *, connection: sqlite3.Connection | None = None
+    ) -> int:
+        """Consecutive days (ending today or yesterday) with stored move analysis.
+
+        Only the distinct activity days are fetched from SQLite, so the streak is
+        derived from a few hundred rows even when the corpus holds millions of
+        individual analysed moves.
+        """
+        db_connection = connection if connection is not None else self.database.connection
+        rows = db_connection.execute(
+            """
+            SELECT DISTINCT DATE(created_at, 'localtime') AS day
+            FROM move_analyses
+            WHERE created_at IS NOT NULL
+            """
         ).fetchall()
         days: set[date] = set()
         for row in rows:
-            value = str(row["created_at"] or "")
+            value = row["day"]
+            if not value:
+                continue
             try:
-                parsed = datetime.fromisoformat(value)
+                days.add(date.fromisoformat(str(value)))
             except ValueError:
                 continue
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=timezone.utc)
-            days.add(parsed.astimezone().date())
         if not days:
             return 0
         today = datetime.now().astimezone().date()
@@ -1084,39 +1481,278 @@ class StatisticsRepository:
             cursor = date.fromordinal(cursor.toordinal() - 1)
         return streak
 
-    def player_rating(self) -> PlayerRating | None:
+    def player_rating(
+        self, *, connection: sqlite3.Connection | None = None
+    ) -> PlayerRating | None:
         """Latest rating for the configured account from imported game metadata.
 
         Ratings are only reported when the player has configured a Lichess or
         Chess.com account and imported games carry an Elo header for that side.
+        The newest rating and the sample size are both resolved inside SQLite so
+        the player's entire imported history is never loaded into Python.
         """
-        names = sorted(SettingsRepository(self.database).main_account_names_lower())
+        db_connection = connection if connection is not None else self.database.connection
+        names = sorted(
+            SettingsRepository(self.database).main_account_names_lower(
+                connection=db_connection
+            )
+        )
         if not names:
             return None
-        placeholders = ", ".join("?" for _ in names)
-        rows = self.database.connection.execute(
-            f"""
-            SELECT LOWER(white) AS white, LOWER(black) AS black,
-                   white_elo, black_elo, source_kind
-            FROM imported_games
-            WHERE (LOWER(white) IN ({placeholders}) OR LOWER(black) IN ({placeholders}))
-              AND (white_elo IS NOT NULL OR black_elo IS NOT NULL)
-            ORDER BY COALESCE(played_at, 0) DESC, id DESC
-            """,
-            (*names, *names),
-        ).fetchall()
-        ratings: list[tuple[int, str]] = []
-        for row in rows:
-            is_white = str(row["white"] or "") in names
-            raw = row["white_elo"] if is_white else row["black_elo"]
-            try:
-                ratings.append((int(str(raw).strip()), _rating_source(str(row["source_kind"] or ""))))
-            except (TypeError, ValueError):
-                continue
-        if not ratings:
+        params = {f"name{index}": name for index, name in enumerate(names)}
+        name_list = ", ".join(f":name{index}" for index in range(len(names)))
+        elo = (
+            f"CASE WHEN LOWER(COALESCE(white, '')) IN ({name_list}) "
+            "THEN white_elo ELSE black_elo END"
+        )
+        numeric = (
+            f"LTRIM(TRIM({elo}), '+-') <> '' "
+            f"AND LTRIM(TRIM({elo}), '+-') NOT GLOB '*[^0-9]*'"
+        )
+        match = (
+            f"(LOWER(COALESCE(white, '')) IN ({name_list}) "
+            f"OR LOWER(COALESCE(black, '')) IN ({name_list}))"
+        )
+        sample_row = db_connection.execute(
+            f"SELECT COUNT(*) AS sample FROM imported_games "
+            f"WHERE {match} AND {elo} IS NOT NULL AND {numeric}",
+            params,
+        ).fetchone()
+        sample = int(sample_row["sample"]) if sample_row is not None else 0
+        if sample == 0:
             return None
-        rating, source = ratings[0]
-        return PlayerRating(rating=rating, source=source, sample=len(ratings))
+        latest = db_connection.execute(
+            f"""
+            SELECT CAST(TRIM({elo}) AS INTEGER) AS rating, source_kind
+            FROM imported_games
+            WHERE {match} AND {elo} IS NOT NULL AND {numeric}
+            ORDER BY COALESCE(played_at, 0) DESC, id DESC
+            LIMIT 1
+            """,
+            params,
+        ).fetchone()
+        if latest is None:
+            return None
+        return PlayerRating(
+            rating=int(latest["rating"]),
+            source=_rating_source(str(latest["source_kind"] or "")),
+            sample=sample,
+        )
+
+    def total_imported_games(self) -> int:
+        """Number of stored imported games (the statistics' source of record)."""
+        row = self.database.connection.execute(
+            "SELECT COUNT(*) FROM imported_games"
+        ).fetchone()
+        return int(row[0])
+
+    def variant_options(self) -> tuple[str, ...]:
+        """Distinct variants present in the stored imported games."""
+        rows = self.database.connection.execute(
+            """
+            SELECT DISTINCT variant FROM imported_games
+            WHERE variant IS NOT NULL AND variant != ''
+            ORDER BY LOWER(variant) ASC
+            """
+        ).fetchall()
+        return tuple(str(row["variant"]) for row in rows)
+
+    def game_performance(
+        self,
+        *,
+        username: str | None = None,
+        variant: str | None = None,
+        opponent_limit: int = 15,
+    ) -> GamePerformance:
+        """Result statistics derived from the stored imported-game records.
+
+        Everything is computed from persisted rows: wins/losses/draws overall and
+        per colour, plus breakdowns by platform, opponent and month. Games with an
+        unknown result (``*``) or without a usable date are simply not attributed
+        to a bucket rather than being counted as an invented value. When no player
+        account is available, only the platform/variant breakdowns are populated.
+
+        The aggregation runs inside SQLite and only the small grouped result sets
+        (platform, month, and the top opponents) are read back, so the size of the
+        imported corpus never dictates the memory used here.
+        """
+        main_accounts = SettingsRepository(self.database).main_account_names_lower()
+        lookup = (username or "").strip().lower()
+        if not lookup and main_accounts:
+            lookup = sorted(main_accounts)[0]
+
+        variants = self.variant_options()
+        configured = bool(lookup)
+        lookup_name = lookup if configured else None
+
+        params: dict[str, object] = {}
+        clauses: list[str] = []
+        if variant:
+            clauses.append("LOWER(COALESCE(variant, '')) = :variant")
+            params["variant"] = variant.strip().lower()
+        variant_where = (" AND " + " AND ".join(clauses)) if clauses else ""
+
+        def _tally(values: list[int]) -> ResultTally:
+            return ResultTally(games=values[0], wins=values[1], losses=values[2], draws=values[3])
+
+        platform_totals: dict[str, int] = {}
+        platform_player: dict[str, list[int]] = {}
+        overall = [0, 0, 0, 0]
+        white = [0, 0, 0, 0]
+        black = [0, 0, 0, 0]
+        periods: dict[str, list[int]] = {}
+
+        if configured:
+            params["name"] = lookup_name
+            match = (
+                "(LOWER(COALESCE(white, '')) = :name"
+                " OR LOWER(COALESCE(black, '')) = :name)"
+            )
+            is_white = "CASE WHEN LOWER(COALESCE(white, '')) = :name THEN 1 ELSE 0 END"
+            outcome = (
+                "CASE"
+                " WHEN result = '1-0' THEN CASE WHEN LOWER(COALESCE(white, '')) = :name"
+                " THEN 'win' ELSE 'loss' END"
+                " WHEN result = '0-1' THEN CASE WHEN LOWER(COALESCE(white, '')) = :name"
+                " THEN 'loss' ELSE 'win' END"
+                " ELSE 'draw' END"
+            )
+            rows = self.database.connection.execute(
+                f"""
+                SELECT COALESCE(source_kind, '') AS source_kind,
+                       {is_white} AS is_white,
+                       {_PERIOD_SQL} AS period,
+                       {outcome} AS outcome,
+                       COUNT(*) AS amount
+                FROM imported_games
+                WHERE result IN ('1-0', '0-1', '1/2-1/2'){variant_where}
+                  AND {match}
+                GROUP BY source_kind, is_white, period, outcome
+                """,
+                params,
+            ).fetchall()
+            for row in rows:
+                amount = int(row["amount"])
+                index = 1 if row["outcome"] == "win" else 2 if row["outcome"] == "loss" else 3
+                label = _platform_label(str(row["source_kind"] or ""))
+                bucket = platform_player.setdefault(label, [0, 0, 0, 0])
+                target = white if int(row["is_white"]) else black
+                for group in (overall, target, bucket):
+                    group[0] += amount
+                    group[index] += amount
+                period_label = row["period"]
+                if period_label:
+                    period_bucket = periods.setdefault(str(period_label), [0, 0, 0, 0])
+                    period_bucket[0] += amount
+                    period_bucket[index] += amount
+
+            opponent_column = (
+                f"CASE WHEN {is_white} = 1"
+                " THEN CASE WHEN COALESCE(black, '') = '' THEN 'Unknown' ELSE black END"
+                " ELSE CASE WHEN COALESCE(white, '') = '' THEN 'Unknown' ELSE white END END"
+            )
+            opponent_rows = self.database.connection.execute(
+                f"""
+                SELECT opponent,
+                       SUM(CASE WHEN outcome = 'win' THEN 1 ELSE 0 END) AS wins,
+                       SUM(CASE WHEN outcome = 'loss' THEN 1 ELSE 0 END) AS losses,
+                       SUM(CASE WHEN outcome = 'draw' THEN 1 ELSE 0 END) AS draws,
+                       COUNT(*) AS amount
+                FROM (
+                    SELECT {opponent_column} AS opponent, {outcome} AS outcome
+                    FROM imported_games
+                    WHERE result IN ('1-0', '0-1', '1/2-1/2'){variant_where}
+                      AND {match}
+                )
+                GROUP BY opponent
+                ORDER BY amount DESC, LOWER(opponent) ASC
+                LIMIT :opponent_limit
+                """,
+                {**params, "opponent_limit": max(0, opponent_limit)},
+            ).fetchall()
+            opponent_entries = tuple(
+                BreakdownEntry(
+                    label=str(row["opponent"]),
+                    tally=ResultTally(
+                        games=int(row["amount"]),
+                        wins=int(row["wins"]),
+                        losses=int(row["losses"]),
+                        draws=int(row["draws"]),
+                    ),
+                )
+                for row in opponent_rows
+            )
+            platform_entries = tuple(
+                BreakdownEntry(label=label, tally=_tally(values))
+                for label, values in sorted(
+                    platform_player.items(),
+                    key=lambda item: (-item[1][0], item[0]),
+                )
+                if values[0] > 0
+            )
+        else:
+            # Without a player account we cannot attribute wins/losses, so the
+            # platform breakdown only reports how many stored games each source
+            # contributed rather than inventing results.
+            rows = self.database.connection.execute(
+                f"""
+                SELECT COALESCE(source_kind, '') AS source_kind, COUNT(*) AS amount
+                FROM imported_games
+                WHERE 1 = 1{variant_where}
+                GROUP BY source_kind
+                """,
+                params,
+            ).fetchall()
+            for row in rows:
+                label = _platform_label(str(row["source_kind"] or ""))
+                platform_totals[label] = platform_totals.get(label, 0) + int(row["amount"])
+            platform_entries = tuple(
+                BreakdownEntry(label=label, tally=ResultTally(games=count))
+                for label, count in sorted(
+                    platform_totals.items(),
+                    key=lambda item: (-item[1], item[0]),
+                )
+                if count > 0
+            )
+            opponent_entries = ()
+
+        period_entries = tuple(
+            BreakdownEntry(label=label, tally=_tally(values))
+            for label, values in sorted(periods.items(), key=lambda item: item[0])
+        )
+        return GamePerformance(
+            configured=configured,
+            username=lookup_name,
+            variant=variant,
+            overall=_tally(overall),
+            as_white=_tally(white),
+            as_black=_tally(black),
+            by_platform=platform_entries,
+            by_opponent=opponent_entries,
+            by_period=period_entries,
+            variants=variants,
+        )
+
+
+# Derives a "YYYY-MM" bucket inside SQLite from whichever date field is present.
+# Mirrors the previous Python helper: a parseable ``date_played`` wins, otherwise
+# the epoch-based ``played_at`` is used, otherwise the row contributes no period.
+_PERIOD_SQL = """
+    CASE
+        WHEN NULLIF(TRIM(COALESCE(date_played, '')), '') IS NOT NULL
+             AND strftime(
+                 '%Y-%m',
+                 REPLACE(REPLACE(TRIM(date_played), '.', '-'), '/', '-')
+             ) IS NOT NULL
+            THEN strftime(
+                '%Y-%m',
+                REPLACE(REPLACE(TRIM(date_played), '.', '-'), '/', '-')
+            )
+        WHEN played_at IS NOT NULL
+            THEN strftime('%Y-%m', CAST(played_at AS INTEGER), 'unixepoch')
+        ELSE NULL
+    END
+"""
 
 
 def _rating_source(source_kind: str) -> str:
@@ -1126,6 +1762,28 @@ def _rating_source(source_kind: str) -> str:
     if "chesscom" in lowered or "chess.com" in lowered:
         return "Chess.com"
     return "Imported"
+
+
+def _platform_label(source_kind: str) -> str:
+    lowered = (source_kind or "").lower()
+    if "lichess" in lowered:
+        return "Lichess"
+    if "chesscom" in lowered or "chess.com" in lowered:
+        return "Chess.com"
+    if "pgn" in lowered:
+        return "PGN file"
+    return source_kind.replace("_", " ").title() if source_kind else "Unknown"
+
+
+def puzzle_key_for(position_fen: str, played_move: str) -> str:
+    """Stable identifier for a training puzzle.
+
+    A puzzle is defined by its position plus the move that was actually played, so
+    the same puzzle can be recognised no matter which generation path produced it
+    (mistakes, player mistakes, or the imported-position corpus). Matches the value
+    backfilled by schema migration v7.
+    """
+    return f"{position_fen}|{played_move}"
 
 
 class QuizRepository:
@@ -1151,15 +1809,19 @@ class QuizRepository:
         source_result: str | None = None,
         engine_data: str | None = None,
         mistake_category: str | None = None,
+        puzzle_key: str | None = None,
     ) -> int:
+        if puzzle_key is None:
+            puzzle_key = puzzle_key_for(position_fen, played_move)
         with self.database.transaction() as connection:
             cursor = connection.execute(
                 """
                 INSERT INTO quizzes(
                     mode, difficulty, source_move_id, position_fen,
                     best_move, played_move, san, explanation, source_kind, source_position_id,
-                    player_color, source_white, source_black, source_result, engine_data, mistake_category
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    player_color, source_white, source_black, source_result, engine_data, mistake_category,
+                    puzzle_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     mode,
@@ -1178,6 +1840,7 @@ class QuizRepository:
                     source_result,
                     engine_data,
                     mistake_category,
+                    puzzle_key,
                 ),
             )
             return int(cursor.lastrowid)
@@ -1198,6 +1861,59 @@ class QuizRepository:
             (source_position_id,),
         ).fetchone()
         return row is not None
+
+    def puzzle_exists(self, puzzle_key: str) -> bool:
+        """True when any quiz (completed or not) already represents this puzzle."""
+        row = self.database.connection.execute(
+            "SELECT 1 FROM quizzes WHERE puzzle_key = ? LIMIT 1", (puzzle_key,)
+        ).fetchone()
+        return row is not None
+
+    def is_puzzle_completed(self, puzzle_key: str) -> bool:
+        row = self.database.connection.execute(
+            "SELECT 1 FROM quizzes WHERE puzzle_key = ? AND completed_at IS NOT NULL LIMIT 1",
+            (puzzle_key,),
+        ).fetchone()
+        return row is not None
+
+    def mark_completed(self, quiz_id: int) -> None:
+        """Persist completion for a solved puzzle.
+
+        Marks the quiz itself and every sibling quiz that shares the puzzle key, so
+        the same puzzle generated through a different path is never offered again.
+        The update is transactional and idempotent (an existing ``completed_at`` is
+        preserved), so it is safe under shutdown/restart.
+        """
+        with self.database.transaction() as connection:
+            row = connection.execute(
+                "SELECT puzzle_key FROM quizzes WHERE id = ?", (quiz_id,)
+            ).fetchone()
+            connection.execute(
+                "UPDATE quizzes SET completed_at = COALESCE(completed_at, CURRENT_TIMESTAMP) WHERE id = ?",
+                (quiz_id,),
+            )
+            if row is not None and row["puzzle_key"]:
+                connection.execute(
+                    """
+                    UPDATE quizzes
+                    SET completed_at = COALESCE(completed_at, CURRENT_TIMESTAMP)
+                    WHERE puzzle_key = ?
+                    """,
+                    (row["puzzle_key"],),
+                )
+
+    def completed_quizzes(self, limit: int = 200) -> list[QuizRecord]:
+        """Completed puzzles, newest first, for a review-only view."""
+        rows = self.database.connection.execute(
+            """
+            SELECT * FROM quizzes
+            WHERE completed_at IS NOT NULL
+            ORDER BY completed_at DESC, id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [QuizRecord(**dict(row)) for row in rows]
 
     def pending_quizzes(
         self,
@@ -1230,6 +1946,13 @@ class QuizRepository:
         params: list[object] = []
         if pending_only:
             query += """
+              AND q.completed_at IS NULL
+              AND (
+                  q.puzzle_key IS NULL OR NOT EXISTS (
+                      SELECT 1 FROM quizzes c
+                      WHERE c.puzzle_key = q.puzzle_key AND c.completed_at IS NOT NULL
+                  )
+              )
               AND NOT EXISTS (
                   SELECT 1 FROM quiz_attempts a WHERE a.quiz_id = q.id AND a.correct = 1
               )
@@ -1346,21 +2069,38 @@ class SettingsRepository:
                 (key, json.dumps(value)),
             )
 
-    def get(self, key: str, default: object = None) -> object:
-        row = self.database.connection.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    def get(
+        self,
+        key: str,
+        default: object = None,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> object:
+        db_connection = connection if connection is not None else self.database.connection
+        row = db_connection.execute(
+            "SELECT value FROM settings WHERE key = ?", (key,)
+        ).fetchone()
         return json.loads(row["value"]) if row is not None else default
 
     def get_int(self, key: str, default: int = 0) -> int:
         value = self.get(key, default)
         return int(value)
 
-    def main_accounts(self) -> tuple[str, str]:
-        lichess = str(self.get("player.lichess_username", "") or "").strip()
-        chesscom = str(self.get("player.chesscom_username", "") or "").strip()
+    def main_accounts(
+        self, *, connection: sqlite3.Connection | None = None
+    ) -> tuple[str, str]:
+        lichess = str(
+            self.get("player.lichess_username", "", connection=connection) or ""
+        ).strip()
+        chesscom = str(
+            self.get("player.chesscom_username", "", connection=connection) or ""
+        ).strip()
         return lichess, chesscom
 
-    def main_account_names_lower(self) -> set[str]:
-        lichess, chesscom = self.main_accounts()
+    def main_account_names_lower(
+        self, *, connection: sqlite3.Connection | None = None
+    ) -> set[str]:
+        lichess, chesscom = self.main_accounts(connection=connection)
         return {name.lower() for name in (lichess, chesscom) if name}
 
 

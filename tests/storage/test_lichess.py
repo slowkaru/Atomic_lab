@@ -34,7 +34,7 @@ def test_schema_v2_migrates_existing_quizzes_without_data_loss(tmp_path: Path) -
     connection.commit()
     connection.close()
 
-    with Database(path) as database:
+    with Database(path, _allow_unprotected_upgrade=True) as database:
         database.migrate()
         row = database.connection.execute("SELECT * FROM quizzes").fetchone()
         tables = {

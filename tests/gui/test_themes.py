@@ -95,6 +95,6 @@ def test_stylesheet_changes_with_app_theme_and_accent() -> None:
     dark = build_stylesheet("dark", "#3d83c5")
     light = build_stylesheet("light", "#c0392b")
 
-    assert "#171a21" in dark
-    assert "#171a21" not in light
+    assert "#151a29" in dark
+    assert "#151a29" not in light
     assert "#c0392b" in light

@@ -67,6 +67,11 @@ def score_to_mover(
     return _score_value(pov.pov(turn))
 
 
+def mover_score_to_white(score: int, mover: chess.Color) -> int:
+    """Convert a centipawn-or-mate score from the moving side to White's POV."""
+    return score if mover == chess.WHITE else -score
+
+
 # ---------------------------------------------------------------------------
 # Lichess-winning-chance move classification
 # ---------------------------------------------------------------------------

@@ -34,7 +34,7 @@ from atomic_lab.ai.coach import Coach
 from atomic_lab.ai.config import AISettings
 from atomic_lab.ai.credentials import CredentialStore
 from atomic_lab.domain.game import GameSession
-from atomic_lab.domain.rules import AtomicRulesError, board_from_fen
+from atomic_lab.domain.rules import AtomicRulesError, board_from_fen, mover_score_to_white
 from atomic_lab.domain.variations import VariationTree
 from atomic_lab.engine.uci import EngineSettings, UCIEngine
 from atomic_lab.gui.board_widget import ArrowSpec, BoardWidget
@@ -69,9 +69,12 @@ _CATEGORY_DESCRIPTIONS = {
 }
 
 
-def _to_white_cp(eval_mover_cp: int, ply: int) -> int:
-    mover = chess.WHITE if ply % 2 == 1 else chess.BLACK
-    return eval_mover_cp if mover == chess.WHITE else -eval_mover_cp
+def _record_mover(record: MoveAnalysisRecord) -> chess.Color:
+    return board_from_fen(record.position_fen).turn
+
+
+def _to_white_cp(eval_mover_cp: int, mover: chess.Color) -> int:
+    return mover_score_to_white(eval_mover_cp, mover)
 
 
 def _is_chesscom_game(headers: dict[str, str]) -> bool:
@@ -107,6 +110,8 @@ class ReviewPage(QWidget):
         engine_path: Path | None,
         credentials: CredentialStore,
         parent: QWidget | None = None,
+        *,
+        defer_initial_load: bool = False,
     ) -> None:
         super().__init__(parent)
         self.database = database
@@ -142,9 +147,16 @@ class ReviewPage(QWidget):
 
         self.cancel_event = threading.Event()
         self._worker = None
+        self._saved_games_loaded = False
         self.coach = self._make_coach()
         self._build_ui()
-        self.refresh_saved_games()
+        if not defer_initial_load:
+            self.refresh_saved_games()
+
+    def ensure_saved_games_loaded(self) -> None:
+        """Load the saved-games list once, on first visit (see :meth:`refresh_saved_games`)."""
+        if not self._saved_games_loaded:
+            self.refresh_saved_games()
 
     def _make_coach(self) -> Coach:
         settings = AISettings(
@@ -252,6 +264,34 @@ class ReviewPage(QWidget):
         # instead of pushing the page taller than the window and clipping it.
         sidebar_scroll, right_layout = scrollable_sidebar()
 
+        # Informational notice for Chess.com users. It lives in the scrolling
+        # sidebar (never the board column) and hides itself as soon as a game is
+        # loaded for review, so it does not obstruct the board or the controls.
+        # The whole row is wrapped in a container so it can be hidden cleanly
+        # (hiding individual layout items would still reserve space).
+        self.chesscom_notice_widget = QWidget()
+        notice_row = QHBoxLayout(self.chesscom_notice_widget)
+        notice_row.setContentsMargins(0, 0, 0, 0)
+        self.chesscom_review_notice = QLabel(
+            "<b>Review a Chess.com game</b><br>"
+            "Automatic Chess.com importing is temporarily unavailable. To review your "
+            "game, copy or export its PGN from Chess.com and paste it into the box below."
+        )
+        self.chesscom_review_notice.setObjectName("ChesscomReviewNotice")
+        self.chesscom_review_notice.setTextFormat(Qt.TextFormat.RichText)
+        self.chesscom_review_notice.setWordWrap(True)
+        self.chesscom_review_notice.setStyleSheet(
+            "background:#eef3ff; color:#1b2a4a; border:1px solid #b8c8ea;"
+            "padding:6px 10px; border-radius:6px;"
+        )
+        notice_row.addWidget(self.chesscom_review_notice, 1)
+        self.chesscom_paste_button = QPushButton("Paste PGN")
+        self.chesscom_paste_button.setToolTip(
+            "Jump to the manual PGN box to paste a Chess.com game."
+        )
+        notice_row.addWidget(self.chesscom_paste_button)
+        right_layout.addWidget(self.chesscom_notice_widget)
+
         right_layout.addWidget(section_label("Paste game PGN"))
         self.pgn_edit = QTextEdit()
         self.pgn_edit.setPlaceholderText(
@@ -332,6 +372,7 @@ class ReviewPage(QWidget):
 
         self.import_button.clicked.connect(self._import_pgn)
         self.load_pasted_button.clicked.connect(self._load_pasted_pgn)
+        self.chesscom_paste_button.clicked.connect(self._focus_manual_pgn_box)
         self.analyse_button.clicked.connect(self._analyse)
         self.export_button.clicked.connect(self._export_pgn)
         self.open_analysis_button.clicked.connect(self._open_current_in_analysis)
@@ -359,6 +400,7 @@ class ReviewPage(QWidget):
         self._refresh_variation_selector()
 
     def refresh_saved_games(self) -> None:
+        self._saved_games_loaded = True
         current_id = self.saved_games_combo.currentData()
         self.saved_games_combo.clear()
         games = self.games.analyzed_games(limit=50)
@@ -424,6 +466,7 @@ class ReviewPage(QWidget):
             black=game.black,
             result=game.result,
         )
+        self._hide_chesscom_notice()
 
     def open_game_at_ply(self, game_id: int, ply: int) -> bool:
         """Load an analyzed game by id and jump directly to the given ply."""
@@ -522,6 +565,7 @@ class ReviewPage(QWidget):
                 self.table.setItem(row, column, item)
         self.table.resizeColumnsToContents()
         self._go_to_ply(0)
+        self._hide_chesscom_notice()
 
     def _open_current_in_analysis(self) -> None:
         """Send the currently loaded PGN to the Analysis tab (reliable review)."""
@@ -542,6 +586,15 @@ class ReviewPage(QWidget):
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid PGN", str(exc))
             return
+
+    def _focus_manual_pgn_box(self) -> None:
+        """Route the Chess.com notice button to the manual PGN input box."""
+        self.pgn_edit.setFocus()
+        self.pgn_edit.ensureCursorVisible()
+
+    def _hide_chesscom_notice(self) -> None:
+        """Hide the Chess.com notice once a game is loaded for review."""
+        self.chesscom_notice_widget.hide()
 
     def _import_pgn(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Import Atomic Chess PGN", "", "PGN files (*.pgn);;All files (*.*)")
@@ -584,6 +637,7 @@ class ReviewPage(QWidget):
         self.metadata_label.setText(format_game_metadata(self._parsed_headers))
         self.metadata_label.show()
         self.session = parsed.session
+        self._hide_chesscom_notice()
         self.cancel_event = threading.Event()
         self.analyse_button.setEnabled(False)
         total_moves = len(parsed.session.records)
@@ -622,7 +676,7 @@ class ReviewPage(QWidget):
                     cancel_event=self.cancel_event,
                 )
 
-        self._worker = run_async(run_review, self._review_done, self._review_failed)
+        self._worker = run_async(run_review, self._review_done, self._review_failed, context=self)
 
     def _close_progress_dialog(self) -> None:
         if hasattr(self, "progress_dialog") and self.progress_dialog is not None:
@@ -692,7 +746,7 @@ class ReviewPage(QWidget):
             graph_points.append(
                 EvalPoint(
                     ply=max(0, first.ply - 1),
-                    eval_white_cp=_to_white_cp(first.eval_before, first.ply),
+                    eval_white_cp=_to_white_cp(first.eval_before, _record_mover(first)),
                     classification="good",
                     san="Start",
                 )
@@ -702,7 +756,7 @@ class ReviewPage(QWidget):
             self.table.insertRow(row)
             move_num = (record.ply + 1) // 2
             move_label = f"{move_num}." if record.ply % 2 == 1 else f"{move_num}..."
-            eval_after_white = _to_white_cp(record.eval_after, record.ply)
+            eval_after_white = _to_white_cp(record.eval_after, _record_mover(record))
             if self._classification_enabled:
                 category_text = (
                     record.mistake_category.replace("_", " ").title()
@@ -804,7 +858,7 @@ class ReviewPage(QWidget):
                 record.move_uci if record.move_uci != record.best_move else None,
                 "#ed9b4b",
             )
-            eval_white = _to_white_cp(record.eval_before, record.ply)
+            eval_white = _to_white_cp(record.eval_before, _record_mover(record))
             self.evaluation_bar.set_score(eval_white)
             self.board.set_review_info(
                 evaluation_cp=eval_white,
@@ -831,7 +885,7 @@ class ReviewPage(QWidget):
             self.board.set_best_move(next_record.best_move if next_record is not None else None)
 
             if record is not None:
-                eval_white = _to_white_cp(record.eval_after, record.ply)
+                eval_white = _to_white_cp(record.eval_after, _record_mover(record))
                 self.evaluation_bar.set_score(eval_white)
                 self.board.set_review_info(
                     evaluation_cp=eval_white,
@@ -839,7 +893,9 @@ class ReviewPage(QWidget):
                     eval_loss=record.eval_loss,
                 )
             elif next_record is not None:
-                eval_white = _to_white_cp(next_record.eval_before, next_record.ply)
+                eval_white = _to_white_cp(
+                    next_record.eval_before, _record_mover(next_record)
+                )
                 self.evaluation_bar.set_score(eval_white)
                 self.board.set_review_info()
             else:
@@ -955,7 +1011,7 @@ class ReviewPage(QWidget):
         def failed(_message: str) -> None:
             self._threat_pending_fen = ""
 
-        self._threat_worker = run_async(run, done, failed)
+        self._threat_worker = run_async(run, done, failed, context=self)
 
     def _on_arrow_options_changed(self, _checked: bool = False) -> None:
         if self._variation_is_active():
@@ -975,8 +1031,9 @@ class ReviewPage(QWidget):
         # Chess.com games are engine analysis only: never offer classification-based practice.
         self.practice_button.setEnabled(is_error and self._classification_enabled)
 
-        before_white = _to_white_cp(record.eval_before, record.ply)
-        after_white = _to_white_cp(record.eval_after, record.ply)
+        mover = _record_mover(record)
+        before_white = _to_white_cp(record.eval_before, mover)
+        after_white = _to_white_cp(record.eval_after, mover)
         explanation_text = self._explanations_by_ply.get(record.ply, record.explanation)
 
         best_san = record.best_move

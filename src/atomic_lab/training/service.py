@@ -31,6 +31,7 @@ from atomic_lab.storage.repositories import (
     QuizRecord,
     QuizRepository,
     SettingsRepository,
+    puzzle_key_for,
 )
 
 
@@ -43,6 +44,12 @@ class AnswerResult:
     best_move: str
     explanation: str
     attempt_id: int | None = None
+
+
+# Move classifications that count as a correct puzzle answer. ``good`` is included
+# because a sound engine alternative is a valid solution even when it is not the
+# engine's single top choice; only inaccuracy/mistake/blunder fail the puzzle.
+_POSITIVE_CLASSIFICATIONS = {"best", "good", "excellent"}
 
 
 @dataclass(frozen=True)
@@ -268,6 +275,10 @@ class TrainingService:
             analysis = self._stored_position_analysis(move.position_fen, move.variations_json)
             if self._quiz_position_rejection_reason(move.position_fen, analysis) is not None:
                 continue
+            # Never regenerate a puzzle that already exists (completed or not) under a
+            # different temporary id; the stable identity is the position + played move.
+            if self.quizzes.puzzle_exists(puzzle_key_for(move.position_fen, move.move_uci)):
+                continue
             board = board_from_fen(move.position_fen)
             try:
                 san = board.san(chess.Move.from_uci(move.move_uci))
@@ -315,26 +326,23 @@ class TrainingService:
         if not normalized:
             return []
 
-        games = self.games.recent(limit=10_000)
-        target_games: dict[int, tuple[str, str | None, str | None, str | None]] = {}
-        mistakes: list[MoveAnalysisRecord] = []
-        for game in games:
-            is_white = (game.white or "").strip().lower() == normalized
-            is_black = (game.black or "").strip().lower() == normalized
-            if is_white or is_black:
-                player_color = "white" if is_white else "black"
-                if color is None or player_color == color:
-                    target_games[game.id] = (player_color, game.white, game.black, game.result)
-                    mistakes.extend(
-                        self.moves.mistakes_by_player_color(game.id, player_color, limit=200)
-                    )
-
-        if not target_games:
+        rows = self.moves.mistakes_by_username(normalized, color=color)
+        if not rows:
             return []
 
+        # Rows arrive already ordered by eval_loss DESC with deterministic
+        # tie-breaks, so the first move seen for a position is the one to keep.
+        target_games: dict[int, tuple[str, str | None, str | None, str | None]] = {}
         seen_fens: set[str] = set()
         unique: list[MoveAnalysisRecord] = []
-        for move in sorted(mistakes, key=lambda m: m.eval_loss, reverse=True):
+        for row in rows:
+            move = row.move
+            target_games[move.game_id] = (
+                row.player_color,
+                row.source_white,
+                row.source_black,
+                row.source_result,
+            )
             if move.position_fen not in seen_fens:
                 seen_fens.add(move.position_fen)
                 unique.append(move)
@@ -349,6 +357,8 @@ class TrainingService:
                 break
             analysis = self._stored_position_analysis(move.position_fen, move.variations_json)
             if self._quiz_position_rejection_reason(move.position_fen, analysis) is not None:
+                continue
+            if self.quizzes.puzzle_exists(puzzle_key_for(move.position_fen, move.move_uci)):
                 continue
             board = board_from_fen(move.position_fen)
             try:
@@ -650,7 +660,11 @@ class TrainingService:
             # unavoidable forced mate against them). Defensible and winning-by-
             # force positions stay eligible as puzzles.
             rejected = self._quiz_position_rejection_reason(position.fen, analysis) is not None
-            if not rejected and not self.quizzes.position_source_exists(position.id):
+            if (
+                not rejected
+                and not self.quizzes.position_source_exists(position.id)
+                and not self.quizzes.puzzle_exists(puzzle_key_for(position.fen, position.played_move))
+            ):
                 # Look up the imported game for player info
                 game = self._imported_game_for_position(position.id)
                 source_white = source_black = source_result = None
@@ -806,7 +820,13 @@ class TrainingService:
         board = board_from_fen(quiz.position_fen)
         if move not in board.legal_moves:
             raise ValueError("Illegal Atomic Chess move")
-        correct = move.uci() == quiz.best_move or classification == "best"
+        # Grade by the actual move quality, never by a bare match against the stored
+        # best move: a Good move that differs from the engine's top choice is still a
+        # correct answer, while only inaccuracy/mistake/blunder fail the puzzle.
+        if classification is not None:
+            correct = classification in _POSITIVE_CLASSIFICATIONS
+        else:
+            correct = move.uci() == quiz.best_move
         score = (50 if used_hint else 100) if correct else 0
         attempt_id = self.quizzes.record_attempt(
             quiz_id,
@@ -826,6 +846,17 @@ class TrainingService:
             explanation=quiz.explanation,
             attempt_id=attempt_id,
         )
+
+    def mark_quiz_completed(self, quiz_id: int) -> None:
+        """Persist that a puzzle was fully solved so it never reappears.
+
+        Keyed on the puzzle's stable identity, so a re-generated copy of the same
+        puzzle is marked complete too. Idempotent and transaction-backed.
+        """
+        self.quizzes.mark_completed(quiz_id)
+
+    def completed_quizzes(self, limit: int = 200) -> list[QuizRecord]:
+        return self.quizzes.completed_quizzes(limit)
 
     def recurring_quiz_weaknesses(self, min_attempts: int = 1) -> list[CategoryAttemptStats]:
         return self.quizzes.recurring_quiz_mistakes(min_attempts=min_attempts)

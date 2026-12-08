@@ -80,6 +80,7 @@ def import_chesscom_user_games(
                 job_id=job_id,
                 source_kind="chesscom_api",
                 source_game_id=game.headers.get("GameId"),
+                bump_generation=False,
             )
             if stored:
                 imported += 1
@@ -92,6 +93,7 @@ def import_chesscom_user_games(
                 last_played_at = timestamp if last_played_at is None else min(last_played_at, timestamp)
             if processed % batch_size == 0:
                 save("running")
+                repository.bump_explorer_generation()
         if cancel_event is not None and cancel_event.is_set():
             return save("cancelled")
 
@@ -122,3 +124,8 @@ def import_chesscom_user_games(
         )
     except Exception as exc:
         return save("failed", error=str(exc))
+    finally:
+        try:
+            repository.bump_explorer_generation()
+        except Exception:
+            pass

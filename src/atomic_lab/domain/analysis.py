@@ -49,6 +49,9 @@ class PositionAnalysis:
     variations: tuple[EngineVariation, ...]
     analysis_complete: bool = True
     diagnostic: EngineDiagnostic | None = None
+    seldepth: int = 0
+    nps: int = 0
+    time_ms: int = 0
 
     @property
     def best_variation(self) -> EngineVariation:

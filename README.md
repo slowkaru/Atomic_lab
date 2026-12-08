@@ -9,11 +9,12 @@ The application uses `chess.variant.AtomicBoard` as the rules authority. Fairy-S
 - Interactive Atomic Chess board with click-to-move, true drag/drop, promotion selection, legal-move markers, last-move highlights, best-move arrows, explosion effects, and board flipping.
 - Lichess-style default board with customizable light/dark squares, highlights, coordinates, accent colors, app themes, and Cburnett SVG or Unicode pieces.
 - Play as White, Black, or both players; undo, redo, restart, FEN loading, PGN import, and PGN export.
-- Asynchronous Fairy-Stockfish analysis with depth, move time, thread, hash, and MultiPV 1–10 controls.
+- Asynchronous Fairy-Stockfish analysis with fixed-depth or Auto iterative-deepening modes, configured or unlimited search time, thread, hash, and MultiPV 1–10 controls; live variation arrows refresh at a configurable 1/2/3/5-second interval.
 - Full principal variations, a live White-perspective evaluation bar, clickable variation previews, and cancellation of obsolete searches.
 - Automatic engine assessment and grounded explanation after every played move for both colors.
 - PGN game review that analyzes every move, saves the result, and shows move-by-move classifications.
 - Large local PGN streaming imports and official Lichess API imports with Atomic-only filtering, FEN deduplication, progress, cancellation, and resumable local checkpoints.
+- Manual PGN paste import (one or several games at once) for Chess.com and Lichess. Automated Chess.com archive importing is temporarily unavailable; see "Chess.com games (manual import)" below.
 - On-demand Lichess training that samples imported positions, analyzes only that batch with Fairy-Stockfish, and saves source-linked quizzes with factual explanations.
 - Provider-independent AI coaching for Ollama, OpenAI-compatible APIs, and Gemini.
 - Windows Credential Manager storage for API keys. Keys are never written to SQLite, settings, logs, or PGN files.
@@ -102,7 +103,7 @@ The bundled Cburnett SVG pieces come from Lichess and are distributed under GPLv
 
 ## Lichess imports and corpus training
 
-Open **Lichess Import** to choose either source:
+Open **Games Import** to choose one of these automated sources (the page also hosts the manual PGN importer described below):
 
 - **Local PGN collection:** streams the file without loading it all into memory, accepts only explicit Atomic variants, skips malformed or illegal games, deduplicates positions by FEN, and writes positions in batches. Cancelled or failed local jobs can be resumed when the source file is unchanged.
 - **Lichess API:** calls the official `GET /api/games/user/{username}` export with `perfType=atomic`, millisecond `since`/`until`, and optional `max`. The PGN response is consumed as a stream. HTTP 429 and 5xx responses are retried with bounded backoff, and failures are shown without exposing credentials.
@@ -110,6 +111,18 @@ Open **Lichess Import** to choose either source:
 Imported candidates are stored before analysis. In **Training**, choose the `lichess` mode to sample a small batch, analyze only those positions with Fairy-Stockfish, and create source-linked quizzes. Difficulty is derived from the engine's score gap, and every explanation is a factual engine summary rather than an invented tactical story.
 
 The Lichess API is subject to upstream throttling and availability. Atomic Lab does not claim strength parity with lichess.org's hosted analysis.
+
+### Chess.com games (manual import)
+
+Automatic Chess.com archive importing is **temporarily unavailable** due to integration limitations. It is **deferred and may be restored** in a future update; it is not permanently discontinued. The Chess.com importer code remains in the codebase for that purpose but is not offered in the user interface.
+
+Chess.com games themselves remain fully supported:
+
+- **Manual PGN import:** copy or export a game's PGN from Chess.com and paste it into the **Manual PGN (paste)** box on the Import Games page. Atomic Chess PGNs — including Chess.com 2PC "Variants" exports — are imported with player names, ratings, result, time control, and date preserved. Multiple games can be pasted at once.
+- **Game Review:** compatible, manually imported Chess.com Atomic games open in Game Review with engine analysis. As before, move classification labels stay off for Chess.com games and review runs in engine-analysis-only mode.
+- **Already imported games:** existing Chess.com records in the database are preserved and remain browsable and reviewable.
+
+Standard Chess and unsupported-variant PGNs are rejected with an explanation; they are never silently treated as Atomic.
 
 ## AI coach configuration
 

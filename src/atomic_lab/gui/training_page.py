@@ -93,6 +93,7 @@ class TrainingPage(QWidget):
     open_in_analysis = Signal(str, object)
     open_source_game_in_analysis = Signal(str, int, object)
     open_in_review = Signal(int, int)
+    quiz_attempt_recorded = Signal()
 
     def __init__(
         self,
@@ -668,6 +669,7 @@ class TrainingPage(QWidget):
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
         self.board.set_threat_arrows(None)
+        self.board.set_best_move_arrow(None)
         self.board.set_hint_square(None)
         self.board.set_last_move(None)
         self.board.set_review_info()
@@ -770,6 +772,7 @@ class TrainingPage(QWidget):
         self.board.set_hint_square(None)
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
+        self.board.set_best_move_arrow(None)
         self.board.set_threat_arrows(None)
         self.board.set_review_info()
         self._sync_board_and_history()
@@ -793,6 +796,7 @@ class TrainingPage(QWidget):
                 self.answered = True
                 if answer.correct:
                     self.quiz_completed = True
+                    self.service.mark_quiz_completed(self.current_quiz.id)
                     stats = self.service.statistics()
                     self.prompt.setText(
                         f"Congratulations! {record.san} is the best move (score {answer.score})! "
@@ -811,6 +815,7 @@ class TrainingPage(QWidget):
                         "Incorrect. Use '← Try Again' to retry, or 'Hint' to reveal the engine's suggested move."
                     )
                 self._refresh_history()
+                self.quiz_attempt_recorded.emit()
             else:
                 self.prompt.setText(f"Played {record.san}.")
             return
@@ -950,10 +955,20 @@ class TrainingPage(QWidget):
         self._display_position_analysis(after)
 
         if quiz_turn and self.current_quiz is not None and not self.quiz_completed and not self.quiz_failed:
+            # The engine could not reliably evaluate this move: it is not graded at
+            # all, so the quiz stays active and the learner is never told they failed.
+            if assessment.classification == "analysis_incomplete":
+                self.prompt.setText(
+                    "Fairy-Stockfish could not fully evaluate this move, so it is not graded. "
+                    "Try again or play another move."
+                )
+                return
             is_best_at_start = ply == 1 and move_uci == self.current_quiz.best_move
             replayed_mistake = ply == 1 and move_uci == self.current_quiz.played_move
+            # Grade purely by the move's real quality (best/good are both correct);
+            # a Good alternative is never failed just for not matching the top move.
             move_ok = is_best_at_start or (
-                not replayed_mistake and assessment.classification in {"best", "good"} and assessment.eval_loss <= 20
+                not replayed_mistake and assessment.classification in {"best", "good"}
             )
             if move_ok:
                 self.player_moves_done += 1
@@ -965,8 +980,9 @@ class TrainingPage(QWidget):
                     expected_fen = after.fen
                     self._awaiting_engine_reply = True
                     self.board.set_interactive(False)
+                    label = "Best move" if assessment.classification == "best" else "Good move"
                     self.prompt.setText(
-                        f"Good move ({self.player_moves_done}/{self.target_player_moves})! Engine is replying…"
+                        f"{label} ({self.player_moves_done}/{self.target_player_moves})! Engine is replying…"
                     )
                     QTimer.singleShot(
                         120,
@@ -991,6 +1007,7 @@ class TrainingPage(QWidget):
             self.attempt_recorded = True
             self.active_attempt_id = res.attempt_id
             self._refresh_history()
+            self.quiz_attempt_recorded.emit()
         elif update_attempt and self.active_attempt_id is not None:
             self.quizzes.update_attempt_review(
                 self.active_attempt_id,
@@ -1014,24 +1031,46 @@ class TrainingPage(QWidget):
         self.answered = True
         if self.current_quiz is not None and not self.attempt_recorded:
             first_uci = self.session.records[0].move_uci if self.session and self.session.records else assessment.played_move
+            # Record the move's real quality (best or good); a good alternative must
+            # not be stored as if it were the engine's top move.
+            first_assessment = self._move_assessments.get(1)
+            first_classification = (
+                first_assessment.classification if first_assessment is not None else assessment.classification
+            )
+            if first_classification not in {"best", "good"}:
+                first_classification = "good"
             res = self.service.answer(
                 self.current_quiz.id,
                 first_uci,
-                eval_loss=0,
-                classification="best",
+                eval_loss=first_assessment.eval_loss if first_assessment is not None else 0,
+                classification=first_classification,
                 used_hint=self.used_hint,
             )
             self.attempt_recorded = True
             self.active_attempt_id = res.attempt_id
             self._refresh_history()
+            self.quiz_attempt_recorded.emit()
+        # Persist completion against the puzzle's stable identity so it never
+        # reappears, even after restarting the application.
+        if self.current_quiz is not None:
+            self.service.mark_quiz_completed(self.current_quiz.id)
         stats = self.service.statistics()
-        # Feature 5: never auto-reveal the engine's move once the quiz is solved.
+        # Feature 5: never auto-reveal the engine's move once the quiz is solved. The
+        # blue best-move arrow set for a Good alternative is deliberately kept: it is
+        # positive feedback for a correct-but-not-top move, not a hint for an unsolved
+        # puzzle (a plain Best move never sets it in the first place).
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
         self.board.set_threat_arrows(None)
         self.play_vs_computer_btn.setEnabled(self.engine_service is not None)
+        good_alternative = (
+            assessment.classification == "good"
+            and bool(assessment.best_move)
+            and assessment.played_move != assessment.best_move
+        )
+        headline = "Good move!" if good_alternative else "Congratulations!"
         self.prompt.setText(
-            f"Congratulations! Quiz solved in {self.player_moves_done} move(s)! "
+            f"{headline} Quiz solved in {self.player_moves_done} move(s)! "
             f"Current streak: {stats.current_streak} (Best: {stats.best_streak}). "
             f"Enable 'Play vs Computer' or click 'Next quiz'."
         )
@@ -1051,6 +1090,7 @@ class TrainingPage(QWidget):
             self.attempt_recorded = True
             self.active_attempt_id = res.attempt_id
             self._refresh_history()
+            self.quiz_attempt_recorded.emit()
         self._apply_assessment_to_ui(assessment, update_prompt=False, show_threat=True)
         self._arm_try_again(max(0, self.session.ply - 1) if self.session is not None else 0)
         self.play_vs_computer_btn.setEnabled(self.engine_service is not None)
@@ -1070,24 +1110,35 @@ class TrainingPage(QWidget):
             return
         self.quiz_moves = [(rec.move_uci, "") for rec in self.session.records]
         self._sync_board_and_history()
-        # The opponent's reply replaces any prior threat arrow on the board.
+        # The opponent's reply replaces any prior threat / best-move arrow on the
+        # board, so no arrow is ever left pointing at a stale position.
         self.board.set_threat_arrows(None)
+        self.board.set_best_move_arrow(None)
         if record.explosion_squares:
             self.board.show_explosion(record.explosion_squares)
         if during_quiz:
             if self.session.board.is_game_over():
                 if self.current_quiz is not None and not self.attempt_recorded:
                     first_uci = self.session.records[0].move_uci
+                    first_assessment = self._move_assessments.get(1)
+                    first_classification = (
+                        first_assessment.classification if first_assessment is not None else "best"
+                    )
+                    if first_classification not in {"best", "good"}:
+                        first_classification = "good"
                     res = self.service.answer(
                         self.current_quiz.id,
                         first_uci,
-                        eval_loss=0,
-                        classification="best",
+                        eval_loss=first_assessment.eval_loss if first_assessment is not None else 0,
+                        classification=first_classification,
                         used_hint=self.used_hint,
                     )
                     self.attempt_recorded = True
                     self.active_attempt_id = res.attempt_id
                     self._refresh_history()
+                    self.quiz_attempt_recorded.emit()
+                if self.current_quiz is not None:
+                    self.service.mark_quiz_completed(self.current_quiz.id)
                 self.quiz_completed = True
                 self.answered = True
                 stats = self.service.statistics()
@@ -1163,21 +1214,30 @@ class TrainingPage(QWidget):
             classification=assessment.classification,
             eval_loss=assessment.eval_loss,
         )
-        # Feature 5: Training feedback never auto-draws the engine's move. The best
-        # move is only rendered when the learner asks for a hint explicitly, so no
-        # solution / continuation arrow is pushed onto the board here.
+        # A Good move that is not the engine's top choice is still correct: show it
+        # positively and mark the engine's preferred move with a distinct BLUE arrow
+        # (never the red threat arrow, and never auto-playing it). Incorrect moves may
+        # show the opponent's genuine reply as a red threat arrow instead.
+        is_good_alternative = (
+            assessment.classification == "good"
+            and bool(assessment.best_move)
+            and assessment.played_move != assessment.best_move
+        )
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
-        # Feature 1: an incorrect move may show the opponent's genuine reply as a
-        # red threat arrow. This is the engine's own candidate, never the played
-        # move nor the puzzle solution, and never invented when the position is
-        # quiet. Correct moves keep the board clear of arrows.
+        self.board.set_best_move_arrow(assessment.best_move if is_good_alternative else None)
         self.board.set_threat_arrows(self._opponent_threat_arrows(assessment) if show_threat else None)
         if update_prompt:
             if assessment.classification == "best":
                 self.prompt.setText(
                     f"Best move! {assessment.played_move} keeps evaluation {score / 100:+.2f}. "
                     f"Continue playing or click Next quiz."
+                )
+            elif is_good_alternative:
+                self.prompt.setText(
+                    f"Good move! {assessment.played_move} is a strong alternative "
+                    f"(loss {assessment.eval_loss} cp). The blue arrow shows the engine's "
+                    f"top choice — keep playing or continue the sequence."
                 )
             else:
                 self.prompt.setText(
@@ -1187,6 +1247,11 @@ class TrainingPage(QWidget):
         if assessment.classification == "best":
             self.explanation.setPlainText(
                 f"Best move ({assessment.played_move}). Evaluation loss {assessment.eval_loss} cp."
+            )
+        elif is_good_alternative:
+            self.explanation.setPlainText(
+                f"Good alternative ({assessment.played_move}). Evaluation loss {assessment.eval_loss} cp. "
+                f"The blue arrow marks the engine's best move ({assessment.best_move})."
             )
         else:
             self.explanation.setPlainText(
@@ -1251,6 +1316,7 @@ class TrainingPage(QWidget):
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
         self.board.set_hint_square(None)
+        self.board.set_best_move_arrow(None)
         self.board.set_threat_arrows(None)
         self.board.set_review_info()
         self._sync_board_and_history()
@@ -1264,6 +1330,7 @@ class TrainingPage(QWidget):
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
         self.board.set_hint_square(None)
+        self.board.set_best_move_arrow(None)
         self.board.set_threat_arrows(None)
         self.board.set_review_info()
         self._sync_board_and_history()
@@ -1309,6 +1376,7 @@ class TrainingPage(QWidget):
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
         self.board.set_hint_square(None)
+        self.board.set_best_move_arrow(None)
         self.board.set_threat_arrows(None)
         self.board.set_review_info()
         self.class_label.setText("Classification: —")
@@ -1343,6 +1411,7 @@ class TrainingPage(QWidget):
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
         self.board.set_hint_square(None)
+        self.board.set_best_move_arrow(None)
         self.board.set_threat_arrows(None)
         self.board.set_review_info()
         self.class_label.setText("Classification: —")
@@ -1362,6 +1431,7 @@ class TrainingPage(QWidget):
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
         self.board.set_hint_square(None)
+        self.board.set_best_move_arrow(None)
         self.board.set_threat_arrows(None)
         self.board.set_review_info()
         self._sync_board_and_history()
@@ -1419,9 +1489,10 @@ class TrainingPage(QWidget):
         board = self.session.board
         if move not in board.legal_moves:
             return
-        # Feature 3: an explicit hint replaces any threat arrow so only the
-        # solution (origin square, then origin -> destination) is shown.
+        # Feature 3: an explicit hint replaces any threat arrow / blue best-move
+        # arrow so only the solution (origin square, then origin -> destination) is shown.
         self.board.set_threat_arrows(None)
+        self.board.set_best_move_arrow(None)
         if self.hint_level == 0:
             self.hint_level = 1
             self.board.set_hint_square(move.from_square)
@@ -1593,6 +1664,7 @@ class TrainingPage(QWidget):
         )
         self.explanation.setPlainText(result.explanation)
         self._refresh_history()
+        self.quiz_attempt_recorded.emit()
 
     def _refresh_history(self) -> None:
         stats = self.service.statistics()

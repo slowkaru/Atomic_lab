@@ -12,12 +12,56 @@ import chess
 import chess.pgn
 import chess.variant
 
+from atomic_lab.config import (
+    IMPORT_DISK_SAFETY_MARGIN,
+    IMPORT_GROWTH_FACTOR,
+    MAX_DATABASE_BYTES,
+)
+from atomic_lab.storage.backup import BackupError, check_import_admission
 from atomic_lab.storage.database import Database
 from atomic_lab.storage.repositories import ImportJobRecord, ImportRepository
 
 
 class PGNImportError(RuntimeError):
     pass
+
+
+class ImportAdmissionError(PGNImportError):
+    """An import was refused before any game was stored (Phase 8 admission).
+
+    Raised when the import would not fit in the available disk space or would
+    exceed the configured storage limit. Subclasses :class:`PGNImportError` so
+    existing import error handling keeps working; no game is ever stored, so
+    already-committed user data is untouched and no partial transaction remains.
+    """
+
+
+def _require_import_admission(source: Path, database: Database) -> None:
+    """Refuse an import up front when it cannot be admitted (Phase 8).
+
+    Estimates the database growth from the source PGN size (deliberately
+    pessimistic), then checks it against the free disk space and the optional
+    configured storage limit before any game is stored. ``:memory:`` and a
+    missing source have nothing to admit.
+    """
+    if str(database.path) == ":memory:" or not source.is_file():
+        return
+    try:
+        database_bytes = database.path.stat().st_size if database.path.exists() else 0
+    except OSError:
+        database_bytes = 0
+    try:
+        check_import_admission(
+            database.path.parent,
+            source_bytes=source.stat().st_size,
+            database_bytes=database_bytes,
+            growth_factor=IMPORT_GROWTH_FACTOR,
+            max_database_bytes=MAX_DATABASE_BYTES,
+            safety_margin=IMPORT_DISK_SAFETY_MARGIN,
+            operation="PGN import",
+        )
+    except BackupError as exc:
+        raise ImportAdmissionError(str(exc)) from exc
 
 
 def _iter_pgn_blocks(stream) -> list[str]:
@@ -46,6 +90,7 @@ def _store_chesscom_2pc_text(
     *,
     job_id: int,
     source_kind: str,
+    bump_generation: bool = True,
 ) -> tuple[bool, int]:
     # Chess.com 2PC ("Variants") exports use the same unified parser as every
     # other source; the original PGN text is preserved verbatim.
@@ -54,6 +99,7 @@ def _store_chesscom_2pc_text(
         repository,
         job_id=job_id,
         source_kind=source_kind,
+        bump_generation=bump_generation,
     )
 
 
@@ -147,6 +193,7 @@ def store_pgn_text(
     source_kind: str,
     source_game_id: str | None = None,
     extra_headers: dict[str, str] | None = None,
+    bump_generation: bool = True,
 ) -> tuple[bool, int]:
     """Import a single PGN from any source through the shared parser.
 
@@ -155,6 +202,9 @@ def store_pgn_text(
     variant is preserved (standard chess is never silently treated as Atomic),
     and the original PGN text plus source metadata are stored. Returns
     ``(stored, positions_added)``.
+
+    ``bump_generation`` is disabled by bulk importers, which invalidate the
+    Explorer caches once per batch rather than once per stored game.
     """
     from atomic_lab.review.pgn import PGNError, parse_pgn
 
@@ -189,11 +239,13 @@ def store_pgn_text(
         pgn_hash=game_hash(pseudo_headers, parsed.initial_fen, positions),
         positions=[(ply, fen, move) for ply, (fen, move) in enumerate(positions, start=1)],
         pgn=pgn_text,
+        explorer_history_known="FEN" not in parsed.headers,
         white_elo=headers.get("WhiteElo"),
         black_elo=headers.get("BlackElo"),
         time_control=headers.get("TimeControl"),
         site=headers.get("Site"),
         date_played=headers.get("UTCDate") or headers.get("Date"),
+        bump_generation=bump_generation,
     )
     return (game_id is not None), added
 
@@ -205,6 +257,7 @@ def store_atomic_game(
     job_id: int,
     source_kind: str,
     source_game_id: str | None = None,
+    bump_generation: bool = True,
 ) -> tuple[bool, int]:
     """Backward-compatible wrapper that stores an in-memory game.
 
@@ -218,6 +271,7 @@ def store_atomic_game(
         source_kind=source_kind,
         source_game_id=source_game_id,
         extra_headers=dict(game.headers),
+        bump_generation=bump_generation,
     )
 
 
@@ -241,6 +295,10 @@ def import_pgn_file(
     source = Path(path).expanduser().resolve()
     if not source.is_file():
         raise PGNImportError(f"PGN file not found: {source}")
+
+    # Admit the import before any game is stored: a refused admission leaves
+    # already-committed user data untouched and creates no partial state.
+    _require_import_admission(source, database)
 
     repository = ImportRepository(database)
     if job_id is None:
@@ -306,6 +364,7 @@ def import_pgn_file(
                             repository,
                             job_id=job_id,
                             source_kind="local_pgn",
+                            bump_generation=False,
                         )
                     else:
                         parsed_game = chess.pgn.read_game(io.StringIO(block))
@@ -315,6 +374,7 @@ def import_pgn_file(
                                 repository,
                                 job_id=job_id,
                                 source_kind="local_pgn",
+                                bump_generation=False,
                             )
                             if parsed_game is not None
                             else (False, 0)
@@ -328,6 +388,7 @@ def import_pgn_file(
                     since_checkpoint += 1
                     if since_checkpoint >= batch_size:
                         save("running")
+                        repository.bump_explorer_generation()
                         since_checkpoint = 0
                         if cancel_event is not None and cancel_event.is_set():
                             break
@@ -347,6 +408,7 @@ def import_pgn_file(
                         repository,
                         job_id=job_id,
                         source_kind="local_pgn",
+                        bump_generation=False,
                     )
                     if stored:
                         imported += 1
@@ -357,6 +419,7 @@ def import_pgn_file(
                     since_checkpoint += 1
                     if since_checkpoint >= batch_size:
                         save("running")
+                        repository.bump_explorer_generation()
                         since_checkpoint = 0
                         if cancel_event is not None and cancel_event.is_set():
                             break
@@ -378,3 +441,11 @@ def import_pgn_file(
             error=str(exc),
         )
         raise
+    finally:
+        # Invalidate Explorer results once at the end even when the final partial
+        # batch (or a cancelled/failed import) never reached a batch boundary.
+        # Best-effort: a failure here must never mask the import outcome.
+        try:
+            repository.bump_explorer_generation()
+        except Exception:
+            pass

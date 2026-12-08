@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 
 import chess
@@ -8,6 +9,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLabel, QLineEdit, QMessageBox
 
 import atomic_lab.gui.app as app_module
+import atomic_lab.gui.home_page as home_module
 from atomic_lab.gui.app import MainWindow
 from atomic_lab.gui.home_page import (
     AccuracyChart,
@@ -59,6 +61,10 @@ def _add_analyzed_game(database: Database, classification: str = "blunder") -> t
     return game_id, move_id
 
 
+def _wait_for_dashboard(qtbot, page: HomeDashboardPage) -> None:
+    qtbot.waitUntil(lambda: page._dashboard_cache_valid, timeout=5000)
+
+
 def test_home_is_personalized_and_profile_saves_locally(qtbot, tmp_path) -> None:
     with Database(tmp_path / "home-profile.db") as database:
         database.migrate()
@@ -72,19 +78,22 @@ def test_home_is_personalized_and_profile_saves_locally(qtbot, tmp_path) -> None
         window.home_page.save_name_button.click()
 
         assert SettingsRepository(database).get("profile.display_name") == "slowkaro"
-        assert window.home_page.welcome_title.text() == "Welcome, slowkaro!"
+        assert window.home_page.welcome_title.accessibleName() == "Welcome, slowkaro!"
+        assert "slowkaro" in window.home_page.welcome_title.text()
+        assert "#d94f70" in window.home_page.welcome_title.text()
         assert window.settings_page.display_name.text() == "slowkaro"
 
         window.navigation.setCurrentRow(window.navigation_rows["settings"])
         window.settings_page.display_name.setText("Atomic Player")
         window.settings_page.save_profile_button.click()
         assert SettingsRepository(database).get("profile.display_name") == "Atomic Player"
-        assert window.home_page.welcome_title.text() == "Welcome, Atomic Player!"
+        assert window.home_page.welcome_title.accessibleName() == "Welcome, Atomic Player!"
+        assert "Atomic Player" in window.home_page.welcome_title.text()
         window.close()
 
         returning_window = MainWindow(database, engine_path=None)
         qtbot.addWidget(returning_window)
-        assert returning_window.home_page.welcome_title.text() == "Welcome back, Atomic Player!"
+        assert returning_window.home_page.welcome_title.accessibleName() == "Welcome back, Atomic Player!"
 
 
 def test_application_launches_home_without_acknowledgment_modal(monkeypatch, tmp_path) -> None:
@@ -107,6 +116,10 @@ def test_application_launches_home_without_acknowledgment_modal(monkeypatch, tmp
         def migrate(self) -> None:
             calls["migrated"] = True
 
+        def schema_compatibility_ready(self) -> bool:
+            calls["compatibility_checked"] = True
+            return True
+
         def close(self) -> None:
             calls["closed"] = True
 
@@ -118,6 +131,12 @@ def test_application_launches_home_without_acknowledgment_modal(monkeypatch, tmp
         def show(self) -> None:
             calls["shown"] = True
 
+        def announce_interrupted_maintenance(self) -> None:
+            calls["announce_interrupted"] = True
+
+        def start_background_maintenance(self) -> None:
+            calls["maintenance_started"] = True
+
     monkeypatch.setattr(app_module, "QApplication", FakeApplication)
     monkeypatch.setattr(app_module, "load_application_fonts", lambda: None)
     monkeypatch.setattr(app_module, "Database", FakeDatabase)
@@ -128,6 +147,10 @@ def test_application_launches_home_without_acknowledgment_modal(monkeypatch, tmp
     assert app_module.main() == 0
     assert calls["migrated"] is True
     assert calls["shown"] is True
+    # An interrupted prior run is announced before any worker rewinds it.
+    assert calls["announce_interrupted"] is True
+    # Coverage reconciliation is scheduled only after the window is on screen.
+    assert calls["maintenance_started"] is True
     assert calls["closed"] is True
 
 
@@ -136,6 +159,7 @@ def test_dashboard_shows_only_real_empty_data(qtbot, tmp_path) -> None:
         database.migrate()
         page = HomeDashboardPage(database)
         qtbot.addWidget(page)
+        _wait_for_dashboard(qtbot, page)
 
         assert page.stat_values["rating"].text() == "—"
         assert page.stat_values["quiz_accuracy"].text() == "—"
@@ -152,11 +176,12 @@ def test_dashboard_refreshes_real_mistakes_and_opens_exact_game_position(qtbot, 
         game_id, _move_id = _add_analyzed_game(database, "blunder")
         page = HomeDashboardPage(database)
         qtbot.addWidget(page)
+        _wait_for_dashboard(qtbot, page)
 
         assert page.stat_values["games"].text() == "1"
         assert page.legend_values["blunder"].text() == "1 (100%)"
         assert page.donut.counts["blunder"] == 1
-        row = page.recent_body.itemAt(0).widget()
+        row = page._recent_rows[0]
         assert row is not None
         with qtbot.waitSignal(page.mistake_open_requested, timeout=1000) as signal:
             row.click()
@@ -181,6 +206,7 @@ def test_accuracy_trend_uses_stored_quiz_attempts(qtbot, tmp_path) -> None:
 
         page = HomeDashboardPage(database)
         qtbot.addWidget(page)
+        _wait_for_dashboard(qtbot, page)
         assert page.stat_values["quiz_accuracy"].text() == "50%"
         assert len(page.accuracy_chart.points) == 1
         assert page.accuracy_chart.points[0][1] == 50.0
@@ -191,6 +217,7 @@ def test_home_quick_actions_and_suggestions_route_to_existing_pages(qtbot, tmp_p
         database.migrate()
         page = HomeDashboardPage(database)
         qtbot.addWidget(page)
+        _wait_for_dashboard(qtbot, page)
 
         for destination, button in page.quick_action_buttons.items():
             with qtbot.waitSignal(page.navigate_requested, timeout=1000) as signal:
@@ -211,6 +238,7 @@ def test_dashboard_clock_updates_from_local_time(qtbot, tmp_path) -> None:
         database.migrate()
         page = HomeDashboardPage(database)
         qtbot.addWidget(page)
+        _wait_for_dashboard(qtbot, page)
         initial = page.clock_card.time_label.text()
         qtbot.waitUntil(lambda: page.clock_card.time_label.text() != initial, timeout=2500)
         assert page.clock_card.date_label.text()
@@ -250,6 +278,7 @@ def test_dashboard_reflows_without_horizontal_overflow(qtbot, tmp_path) -> None:
         database.migrate()
         page = HomeDashboardPage(database)
         qtbot.addWidget(page)
+        _wait_for_dashboard(qtbot, page)
         page.show()
 
         page.resize(700, 480)
@@ -268,6 +297,34 @@ def test_dashboard_reflows_without_horizontal_overflow(qtbot, tmp_path) -> None:
         assert all(column.layout().count() == 2 for column in page.dashboard_columns)
 
 
+def test_dashboard_fits_compact_desktop_height_with_recent_mistakes(qtbot, tmp_path) -> None:
+    with Database(tmp_path / "home-compact-height.db") as database:
+        database.migrate()
+        for _ in range(3):
+            _add_analyzed_game(database)
+
+        page = HomeDashboardPage(database)
+        qtbot.addWidget(page)
+        page.resize(1268, 768)
+        page.show()
+        _wait_for_dashboard(qtbot, page)
+        qtbot.wait(30)
+
+        assert page.scroll.verticalScrollBar().maximum() == 0
+
+
+def test_dashboard_uses_reference_banner_and_action_card_proportions(qtbot, tmp_path) -> None:
+    with Database(tmp_path / "home-visual-layout.db") as database:
+        database.migrate()
+        page = HomeDashboardPage(database)
+        qtbot.addWidget(page)
+        _wait_for_dashboard(qtbot, page)
+
+        assert page.banner.minimumHeight() >= 164
+        assert page.welcome_title.wordWrap() is False
+        assert all(button.minimumHeight() >= 84 for button in page.quick_action_buttons.values())
+
+
 def test_dashboard_mistake_action_opens_review_at_exact_position(qtbot, tmp_path, monkeypatch) -> None:
     with Database(tmp_path / "home-open-game.db") as database:
         database.migrate()
@@ -280,8 +337,8 @@ def test_dashboard_mistake_action_opens_review_at_exact_position(qtbot, tmp_path
             "open_game_at_ply",
             lambda game, ply: opened.update(game_id=game, ply=ply) or True,
         )
-        window.home_page.refresh_data()
-        row = window.home_page.recent_body.itemAt(0).widget()
+        _wait_for_dashboard(qtbot, window.home_page)
+        row = window.home_page._recent_rows[0]
         row.click()
 
         assert opened == {"game_id": game_id, "ply": 1}
@@ -293,6 +350,7 @@ def test_home_actions_navigate_to_their_real_pages(qtbot, tmp_path) -> None:
         database.migrate()
         window = MainWindow(database, engine_path=None)
         qtbot.addWidget(window)
+        _wait_for_dashboard(qtbot, window.home_page)
         targets = {
             "training": window.training_page,
             "analysis": window.analysis_page,
@@ -304,9 +362,126 @@ def test_home_actions_navigate_to_their_real_pages(qtbot, tmp_path) -> None:
             button.click()
             assert window.page_stack.currentWidget() is targets[destination]
 
-        assert "Atomic Explorer is coming soon" in window.explore_page.findChild(
-            type(window.home_page.welcome_title), "ExploreHeadline"
-        ).text()
+        assert window.explore_page.findChild(QLabel, "PageTitle").text() == "Atomic Explorer"
+        window.close()
+
+
+def test_home_dashboard_reads_run_off_gui_thread_and_reuse_rows(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    with Database(tmp_path / "home-worker.db") as database:
+        database.migrate()
+        _add_analyzed_game(database)
+        main_thread = threading.get_ident()
+        query_threads: list[int] = []
+        original = MoveRepository.recent_mistakes
+
+        def capture_query_thread(self, limit=3, *, connection=None):
+            query_threads.append(threading.get_ident())
+            return original(self, limit, connection=connection)
+
+        monkeypatch.setattr(MoveRepository, "recent_mistakes", capture_query_thread)
+        page = HomeDashboardPage(database)
+        qtbot.addWidget(page)
+        _wait_for_dashboard(qtbot, page)
+
+        assert query_threads
+        assert all(thread_id != main_thread for thread_id in query_threads)
+        row = page._recent_rows[0]
+        page.refresh_data()
+        qtbot.wait(20)
+        assert len(query_threads) == 1
+
+        page.invalidate_data()
+        _wait_for_dashboard(qtbot, page)
+        assert page._recent_rows[0] is row
+        assert len(query_threads) == 2
+
+
+def test_home_discards_stale_snapshot_and_coalesces_refreshes(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    with Database(tmp_path / "home-stale.db") as database:
+        database.migrate()
+        _add_analyzed_game(database)
+        first_ready = threading.Event()
+        release_first = threading.Event()
+        second_ready = threading.Event()
+        release_second = threading.Event()
+        calls = 0
+        original = home_module._load_home_dashboard_snapshot
+
+        def controlled_snapshot(db, cancel_event):
+            nonlocal calls
+            calls += 1
+            call = calls
+            snapshot = original(db, cancel_event)
+            if call == 1:
+                first_ready.set()
+                assert release_first.wait(5)
+            elif call == 2:
+                second_ready.set()
+                assert release_second.wait(5)
+            return snapshot
+
+        monkeypatch.setattr(
+            home_module, "_load_home_dashboard_snapshot", controlled_snapshot
+        )
+        page = HomeDashboardPage(database)
+        qtbot.addWidget(page)
+        qtbot.waitUntil(first_ready.is_set, timeout=5000)
+        page.refresh_data()
+        page.refresh_data()
+        assert calls == 1
+
+        _add_analyzed_game(database, "mistake")
+        page.invalidate_data()
+        release_first.set()
+        qtbot.waitUntil(second_ready.is_set, timeout=5000)
+        assert page.stat_values["games"].text() == "0"
+        assert calls == 2
+
+        release_second.set()
+        _wait_for_dashboard(qtbot, page)
+        assert page.stat_values["games"].text() == "2"
+        assert page.legend_values["blunder"].text() == "1 (50%)"
+        assert page.legend_values["mistake"].text() == "1 (50%)"
+
+
+def test_home_tab_switch_during_refresh_does_not_duplicate_dashboard_query(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    with Database(tmp_path / "home-switch-refresh.db") as database:
+        database.migrate()
+        started = threading.Event()
+        release = threading.Event()
+        calls = 0
+        original = home_module._load_home_dashboard_snapshot
+
+        def controlled_snapshot(db, cancel_event):
+            nonlocal calls
+            calls += 1
+            started.set()
+            assert release.wait(5)
+            return original(db, cancel_event)
+
+        monkeypatch.setattr(
+            home_module, "_load_home_dashboard_snapshot", controlled_snapshot
+        )
+        window = MainWindow(database, engine_path=None)
+        qtbot.addWidget(window)
+        qtbot.waitUntil(started.is_set, timeout=5000)
+
+        window._navigate("analysis")
+        window._navigate("home")
+        window._navigate("training")
+        window._navigate("home")
+        assert calls == 1
+
+        release.set()
+        _wait_for_dashboard(qtbot, window.home_page)
+        assert calls == 1
+        window.close()
 
 
 def _add_multi_ply_analyzed_game(database: Database, blunder_ply: int = 3) -> int:
@@ -366,7 +541,8 @@ def test_dashboard_recent_mistake_shows_real_opponent_elo_date_and_reference(qtb
 
         page = HomeDashboardPage(database)
         qtbot.addWidget(page)
-        row = page.recent_body.itemAt(0).widget()
+        _wait_for_dashboard(qtbot, page)
+        row = page._recent_rows[0]
         labels = " ".join(label.text() for label in row.findChildren(QLabel))
         assert "Blunder · 1. e4" in labels
         assert "vs Rival" in labels
@@ -380,6 +556,7 @@ def test_dashboard_statistics_tiles_are_read_only(qtbot, tmp_path) -> None:
         database.migrate()
         page = HomeDashboardPage(database)
         qtbot.addWidget(page)
+        _wait_for_dashboard(qtbot, page)
 
         assert all(isinstance(label, QLabel) for label in page.stat_values.values())
         assert page.stats_panel.findChildren(QLineEdit) == []
@@ -392,14 +569,17 @@ def test_dashboard_counts_track_new_records(qtbot, tmp_path) -> None:
         database.migrate()
         page = HomeDashboardPage(database)
         qtbot.addWidget(page)
+        _wait_for_dashboard(qtbot, page)
         assert page.donut.counts == {"blunder": 0, "mistake": 0, "inaccuracy": 0}
 
         _add_analyzed_game(database, "inaccuracy")
-        page.refresh_data()
+        page.invalidate_data()
+        _wait_for_dashboard(qtbot, page)
         assert page.donut.counts["inaccuracy"] == 1
 
         _add_analyzed_game(database, "blunder")
-        page.refresh_data()
+        page.invalidate_data()
+        _wait_for_dashboard(qtbot, page)
         assert page.donut.counts["blunder"] == 1
         assert page.stat_values["games"].text() == "2"
         assert page.stat_values["streak"].text() == "1"
@@ -429,6 +609,7 @@ def test_dashboard_rating_comes_from_real_imported_metadata(qtbot, tmp_path) -> 
 
         page = HomeDashboardPage(database)
         qtbot.addWidget(page)
+        _wait_for_dashboard(qtbot, page)
         assert page.stat_values["rating"].text() == "1,842"
         assert "Lichess" in page.stat_notes["rating"].text()
 
@@ -440,6 +621,7 @@ def test_dashboard_suggestions_use_recurring_real_data(qtbot, tmp_path) -> None:
         _add_analyzed_game(database, "blunder")
         page = HomeDashboardPage(database)
         qtbot.addWidget(page)
+        _wait_for_dashboard(qtbot, page)
 
         assert "Missed atomic tactic" in page.suggestion_details["training"].text()
         assert "2 blunders" in page.suggestion_details["database"].text()
@@ -453,8 +635,8 @@ def test_dashboard_mistake_opens_full_original_game_at_exact_ply(qtbot, tmp_path
         window = MainWindow(database, engine_path=None)
         qtbot.addWidget(window)
 
-        window.home_page.refresh_data()
-        row = window.home_page.recent_body.itemAt(0).widget()
+        _wait_for_dashboard(qtbot, window.home_page)
+        row = window.home_page._recent_rows[0]
         row.click()
 
         review = window.review_page
@@ -509,6 +691,7 @@ def test_dashboard_accuracy_range_selector_uses_stored_history(qtbot, tmp_path) 
         quizzes.record_attempt(quiz_id, "e2e4", True, 10)
         page = HomeDashboardPage(database)
         qtbot.addWidget(page)
+        _wait_for_dashboard(qtbot, page)
 
         assert page.accuracy_range.count() == 4
         assert page.accuracy_range.currentData() == 7

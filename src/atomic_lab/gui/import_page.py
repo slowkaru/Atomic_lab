@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import io
 import threading
 from collections.abc import Callable
 from datetime import datetime, time, timezone
 from pathlib import Path
 
 import chess
-from PySide6.QtCore import QDate, QObject, QRunnable, QThreadPool, Signal, Slot, Qt
+from PySide6.QtCore import QDate, QObject, QRunnable, QThreadPool, QTimer, Signal, Slot, Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QDateEdit,
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -38,8 +40,8 @@ from atomic_lab.importing.chesscom import ChessComClient
 from atomic_lab.importing.chesscom_importer import import_chesscom_user_games
 from atomic_lab.importing.lichess import ImportEstimate, LichessClient, format_byte_size
 from atomic_lab.importing.lichess_importer import import_lichess_user_games
-from atomic_lab.importing.pgn_importer import import_pgn_file
-from atomic_lab.review.pgn import export_session
+from atomic_lab.importing.pgn_importer import _iter_pgn_blocks, import_pgn_file, store_pgn_text
+from atomic_lab.review.pgn import PGNError, export_session, parse_pgn
 from atomic_lab.storage.database import Database
 from atomic_lab.storage.repositories import (
     ImportJobRecord,
@@ -54,6 +56,12 @@ from atomic_lab.training.service import (
 )
 
 LARGE_IMPORT_WARNING_BYTES = 120 * 1024 * 1024
+
+# The Imported Games browser renders records incrementally so the UI stays
+# responsive against a million-game corpus. Only this many rows are materialised
+# per page; the rest are fetched on demand via the "Load more" button using
+# cursor (keyset) pagination.
+GAMES_PAGE_SIZE = 500
 
 
 class _ImportWorkerSignals(QObject):
@@ -123,6 +131,7 @@ class _PlayerQuizWorker(QRunnable):
 
 class ImportPage(QWidget):
     quizzes_created = Signal(str, int)
+    import_completed = Signal()
     open_game_in_analysis = Signal(str, object)
     open_game_in_review = Signal(str, object, object)
 
@@ -131,6 +140,8 @@ class ImportPage(QWidget):
         database: Database,
         engine_path: Path | None = None,
         parent: QWidget | None = None,
+        *,
+        defer_initial_load: bool = False,
     ) -> None:
         super().__init__(parent)
         self.database = database
@@ -141,11 +152,31 @@ class ImportPage(QWidget):
         self.cancel_event = threading.Event()
         self._worker: QRunnable | None = None
         self._running = False
+        self._loaded = False
         self._last_lichess_username: str | None = None
         self._pending_import_params: tuple[str, str, datetime, datetime, int | None] | None = None
         self._loaded_games: list[ImportedGameRecord] = []
+        self._games_cursor: tuple[int, int] | None = None
+        self._games_total = 0
+        self._games_filter_user: str | None = None
+        # Debounce the per-keystroke quiz-button database lookup.
+        self._quiz_state_timer = QTimer(self)
+        self._quiz_state_timer.setSingleShot(True)
+        self._quiz_state_timer.setInterval(300)
+        self._quiz_state_timer.timeout.connect(self._update_quiz_button_state)
         self._build_ui()
-        self._refresh()
+        if not defer_initial_load:
+            self._refresh()
+
+    def ensure_loaded(self) -> None:
+        """Load the corpus summary once, on first visit.
+
+        ``_refresh`` runs several aggregate ``COUNT(*)`` queries that can be slow
+        on a million-game corpus, so the main window defers it until the page is
+        actually visible.
+        """
+        if not self._loaded:
+            self._refresh()
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -172,6 +203,48 @@ class ImportPage(QWidget):
         self.stats_label.setObjectName("SectionTitle")
         root.addWidget(self.stats_label)
 
+        # Informational (not an error) notice: automated Chess.com importing is
+        # temporarily unavailable, but Chess.com games are still fully supported
+        # through the manual PGN workflow below.
+        self.chesscom_notice = QLabel(
+            "<b>Chess.com manual import</b><br>"
+            "Automatic Chess.com importing is temporarily unavailable due to integration "
+            "limitations. You can still import your Chess.com games by copying or exporting "
+            "their PGN and pasting it into Atomic Lab's manual PGN importer below."
+        )
+        self.chesscom_notice.setObjectName("ChesscomManualImportNotice")
+        self.chesscom_notice.setTextFormat(Qt.TextFormat.RichText)
+        self.chesscom_notice.setWordWrap(True)
+        self.chesscom_notice.setStyleSheet(
+            "background:#eef3ff; color:#1b2a4a; border:1px solid #b8c8ea;"
+            "padding:6px 10px; border-radius:6px;"
+        )
+        root.addWidget(self.chesscom_notice)
+
+        # Manual PGN importer: the reliable alternative to automated Chess.com
+        # importing. Accepts one game or several pasted Chess.com/Lichess Atomic PGNs.
+        manual_group = QGroupBox("Manual PGN (paste)")
+        manual_layout = QVBoxLayout(manual_group)
+        manual_help = QLabel(
+            "Paste a Chess.com or Lichess Atomic PGN here and import it directly. "
+            "Standard Chess PGNs are rejected with an explanation (they are never treated as Atomic)."
+        )
+        manual_help.setObjectName("Muted")
+        manual_help.setWordWrap(True)
+        manual_layout.addWidget(manual_help)
+        self.manual_pgn_edit = QTextEdit()
+        self.manual_pgn_edit.setPlaceholderText(
+            "Paste a Chess.com or Lichess Atomic PGN here, then click 'Import pasted PGN'."
+        )
+        self.manual_pgn_edit.setMinimumHeight(90)
+        manual_layout.addWidget(self.manual_pgn_edit)
+        manual_actions = QHBoxLayout()
+        manual_actions.addStretch(1)
+        self.manual_import_button = QPushButton("Import pasted PGN")
+        manual_actions.addWidget(self.manual_import_button)
+        manual_layout.addLayout(manual_actions)
+        root.addWidget(manual_group)
+
         local_group = QGroupBox("Local PGN collection")
         local_layout = QHBoxLayout(local_group)
         self.path_edit = QLineEdit()
@@ -189,10 +262,13 @@ class ImportPage(QWidget):
             local_layout.addWidget(widget)
         root.addWidget(local_group)
 
-        api_group = QGroupBox("Online Player Import")
+        api_group = QGroupBox("Online Player Import (Lichess)")
         api_form = QFormLayout(api_group)
         self.api_source = WheelSafeComboBox()
-        self.api_source.addItems(["Lichess", "Chess.com"])
+        # Automated Chess.com archive importing is temporarily withdrawn; only
+        # Lichess remains as a selectable automated source. The Chess.com client
+        # and importer stay in the codebase for a possible future restoration.
+        self.api_source.addItems(["Lichess"])
         self.username_edit = QLineEdit()
         self.username_edit.setPlaceholderText("Lichess username")
         self.since_edit = QDateEdit()
@@ -224,19 +300,6 @@ class ImportPage(QWidget):
         api_actions.addWidget(self.view_player_games_button)
         api_actions.addStretch(1)
         api_form.addRow(api_actions)
-
-        # Red badge shown whenever Chess.com is selected: Chess.com Atomic import
-        # does not work, so the user is warned instead of getting a silent failure.
-        self.chesscom_badge = QLabel("Chess.com import doesn't work")
-        self.chesscom_badge.setStyleSheet(
-            "background:#d9534f; color:#ffffff; font-weight:700; padding:2px 8px; border-radius:4px;"
-        )
-        self.chesscom_badge.setToolTip(
-            "Importing Chess.com Atomic games does not work. Use the Lichess source or import a "
-            "local PGN file instead."
-        )
-        self.chesscom_badge.hide()
-        api_form.addRow("", self.chesscom_badge)
         root.addWidget(api_group)
 
         progress_row = QHBoxLayout()
@@ -283,6 +346,10 @@ class ImportPage(QWidget):
         self.games_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.games_table.horizontalHeader().setStretchLastSection(True)
         games_layout.addWidget(self.games_table, 1)
+        # Incremental loading: the table never renders the whole corpus at once.
+        self.load_more_button = QPushButton("Load more")
+        self.load_more_button.setVisible(False)
+        games_layout.addWidget(self.load_more_button)
         self.tabs.addTab(games_tab, "Imported Games")
 
         # Tab 2: Import Jobs History
@@ -305,14 +372,16 @@ class ImportPage(QWidget):
         self.browse_button.clicked.connect(self._browse)
         self.import_button.clicked.connect(lambda: self._start_local())
         self.resume_button.clicked.connect(lambda: self._start_local(resume=True))
+        self.manual_import_button.clicked.connect(self._start_manual_pgn)
         self.api_source.currentTextChanged.connect(self._on_api_source_changed)
         self.api_import_button.clicked.connect(self._start_api)
         self.quiz_button.clicked.connect(self._create_quizzes_for_user)
         self.view_player_games_button.clicked.connect(self._filter_by_api_username)
         self.cancel_button.clicked.connect(self._cancel)
-        self.username_edit.textChanged.connect(self._update_quiz_button_state)
+        self.username_edit.textChanged.connect(self._quiz_state_timer.start)
         self.filter_games_button.clicked.connect(self._refresh_games_table)
         self.player_filter_edit.returnPressed.connect(self._refresh_games_table)
+        self.load_more_button.clicked.connect(self._load_more_games)
         self.games_table.itemSelectionChanged.connect(self._update_game_action_buttons)
         self.games_table.cellDoubleClicked.connect(lambda _r, _c: self._open_selected_in_review())
         self.open_analysis_button.clicked.connect(self._inspect_selected_in_analysis)
@@ -321,8 +390,6 @@ class ImportPage(QWidget):
     def _on_api_source_changed(self, source: str) -> None:
         self.api_import_button.setText(f"Import from {source}")
         self.username_edit.setPlaceholderText(f"{source} username")
-        # Red badge: warn that Chess.com Atomic import does not work.
-        self.chesscom_badge.setVisible(source == "Chess.com")
 
     def _update_quiz_button_state(self) -> None:
         if self._running:
@@ -346,6 +413,7 @@ class ImportPage(QWidget):
             self.path_edit.setText(path)
 
     def _refresh(self) -> None:
+        self._loaded = True
         stats = self.repository.corpus_stats()
         self.stats_label.setText(
             f"Jobs: {stats.jobs} • Games: {stats.games} • "
@@ -373,19 +441,52 @@ class ImportPage(QWidget):
         self._update_quiz_button_state()
 
     def _refresh_games_table(self) -> None:
+        """Reset the browser to the first page of the current filter.
+
+        Only ``GAMES_PAGE_SIZE`` records are materialised synchronously; the
+        remaining matches are loaded on demand via the "Load more" button. This
+        keeps a million-game corpus from ever being rendered at once.
+        """
         filter_user = self.player_filter_edit.text().strip() or None
-        games = self.repository.list_imported_games(username=filter_user, limit=12_000)
-        self._loaded_games = games
-        self.games_count_label.setText(f"Showing {len(games):,} imported game(s)")
+        self._games_filter_user = filter_user
+        self._games_total = self.repository.count_imported_games(username=filter_user)
+        first_page = self.repository.list_imported_games(
+            username=filter_user, limit=GAMES_PAGE_SIZE, include_pgn=False
+        )
+        self._loaded_games = []
+        self._games_cursor = None
+        self.games_table.setRowCount(0)
+        self._append_games(first_page)
+        self._update_game_action_buttons()
+
+    def _load_more_games(self) -> None:
+        """Append the next page of imported games using cursor pagination."""
+        if self._games_cursor is None:
+            return
+        page = self.repository.list_imported_games(
+            username=self._games_filter_user,
+            limit=GAMES_PAGE_SIZE,
+            after=self._games_cursor,
+            include_pgn=False,
+        )
+        self._append_games(page)
+
+    def _append_games(self, games: list[ImportedGameRecord]) -> None:
+        """Render ``games`` after the rows already shown and advance the cursor."""
+        if not games:
+            self._update_games_header()
+            return
+        start = self.games_table.rowCount()
+        source_labels = {
+            "lichess_api": "Lichess",
+            "chesscom_api": "Chess.com",
+            "local_pgn": "Local PGN",
+            "manual_pgn": "Manual PGN",
+        }
         self.games_table.setUpdatesEnabled(False)
         try:
-            self.games_table.setRowCount(0)
-            source_labels = {
-                "lichess_api": "Lichess",
-                "chesscom_api": "Chess.com",
-                "local_pgn": "Local PGN",
-            }
-            for row, game in enumerate(games):
+            for offset, game in enumerate(games):
+                row = start + offset
                 self.games_table.insertRow(row)
                 w_name = game.white or "White"
                 b_name = game.black or "Black"
@@ -409,7 +510,22 @@ class ImportPage(QWidget):
                     self.games_table.setItem(row, column, item)
         finally:
             self.games_table.setUpdatesEnabled(True)
-        self._update_game_action_buttons()
+        self._loaded_games.extend(games)
+        last = games[-1]
+        self._games_cursor = (last.played_at or 0, last.id)
+        self._update_games_header()
+
+    def _update_games_header(self) -> None:
+        loaded = len(self._loaded_games)
+        if self._games_total > loaded:
+            self.games_count_label.setText(
+                f"Showing {loaded:,} of {self._games_total:,} imported game(s)"
+            )
+        else:
+            self.games_count_label.setText(f"Showing {loaded:,} imported game(s)")
+        has_more = self._games_total > loaded
+        self.load_more_button.setVisible(has_more)
+        self.load_more_button.setEnabled(has_more)
 
     def _update_game_action_buttons(self) -> None:
         has_sel = self._selected_imported_game() is not None
@@ -423,6 +539,11 @@ class ImportPage(QWidget):
         return self._loaded_games[row]
 
     def _build_pgn_and_headers(self, game: ImportedGameRecord) -> tuple[str, dict[str, str]]:
+        # Listings omit the (large) PGN text; fetch it only for the game being opened.
+        if game.pgn is None:
+            full = self.repository.get_imported_game(game.id)
+            if full is not None:
+                game = full
         headers = {
             "White": game.white or "White",
             "Black": game.black or "Black",
@@ -506,7 +627,12 @@ class ImportPage(QWidget):
 
     def _set_running(self, running: bool) -> None:
         self._running = running
-        for button in (self.browse_button, self.import_button, self.api_import_button):
+        for button in (
+            self.browse_button,
+            self.import_button,
+            self.api_import_button,
+            self.manual_import_button,
+        ):
             button.setEnabled(not running)
         self.cancel_button.setEnabled(running)
         self.progress_bar.setVisible(running)
@@ -557,6 +683,89 @@ class ImportPage(QWidget):
             )
 
         self._launch(run)
+
+    def _start_manual_pgn(self) -> None:
+        """Import pasted PGN text (one or several games) via the shared parser.
+
+        This is the reliable manual alternative to automated Chess.com importing.
+        Standard Chess and other unsupported variants are rejected with an
+        explanation (never silently treated as Atomic); Atomic PGNs — including
+        Chess.com 2PC "Variants" exports — are stored with player names, ratings,
+        result, time control and other metadata preserved.
+        """
+        if self._running:
+            return
+        text = self.manual_pgn_edit.toPlainText().strip()
+        if not text:
+            QMessageBox.warning(self, "Manual PGN import", "Paste a PGN before importing.")
+            return
+        blocks = [block for block in _iter_pgn_blocks(io.StringIO(text)) if block.strip()]
+        if not blocks:
+            QMessageBox.warning(self, "Manual PGN import", "No PGN game was found in the pasted text.")
+            return
+
+        job_id = self.repository.create_job("manual_pgn", "Manual PGN paste")
+        imported = 0
+        skipped = 0
+        positions_added = 0
+        errors: list[str] = []
+        for block in blocks:
+            stored, added = store_pgn_text(
+                block, self.repository, job_id=job_id, source_kind="manual_pgn"
+            )
+            if stored:
+                imported += 1
+                positions_added += added
+            else:
+                skipped += 1
+                errors.append(self._manual_pgn_failure_reason(block))
+
+        self.repository.update_progress(
+            job_id,
+            processed_games=len(blocks),
+            imported_games=imported,
+            skipped_games=skipped,
+            positions_added=positions_added,
+            status="completed" if imported else "failed",
+            error="; ".join(errors[:3]) if errors else None,
+        )
+        self._refresh()
+        self._report_manual_import(imported, skipped, errors)
+
+    @staticmethod
+    def _manual_pgn_failure_reason(pgn_text: str) -> str:
+        """Explain why a pasted PGN could not be imported."""
+        try:
+            parse_pgn(pgn_text)
+        except PGNError as exc:
+            return str(exc)
+        except Exception as exc:  # defensive: never crash the import summary
+            return str(exc)
+        return "The PGN contained no usable Atomic moves."
+
+    def _report_manual_import(self, imported: int, skipped: int, errors: list[str]) -> None:
+        if imported and not skipped:
+            self.status_label.setText(f"Imported {imported} game(s) from pasted PGN.")
+            QMessageBox.information(
+                self,
+                "Manual PGN import",
+                f"Imported {imported} Atomic game(s). Select a game in the Imported Games "
+                "table below and open it in Game Review.",
+            )
+            return
+        if imported and skipped:
+            self.status_label.setText(f"Imported {imported} game(s); skipped {skipped}.")
+            details = "\n".join(f"• {reason}" for reason in errors[:5])
+            QMessageBox.information(
+                self,
+                "Manual PGN import",
+                f"Imported {imported} Atomic game(s) and skipped {skipped} that could not be "
+                f"imported:\n\n{details}",
+            )
+            return
+        reason = errors[0] if errors else "The PGN could not be parsed."
+        self.status_label.setText(f"Manual PGN import failed • {reason}")
+        QMessageBox.warning(self, "Manual PGN import", f"No game was imported.\n\n{reason}")
 
     @staticmethod
     def _probe_player_import(
@@ -612,22 +821,6 @@ class ImportPage(QWidget):
             return
         max_games = self.max_spin.value() or None
         source = self.api_source.currentText()
-        if source == "Chess.com":
-            # Chess.com Atomic import does not work; warn clearly instead of a
-            # silent zero-game "success".
-            self.chesscom_badge.setVisible(True)
-            reply = QMessageBox.warning(
-                self,
-                "Chess.com import doesn't work",
-                "Importing Chess.com Atomic games does not work.\n\n"
-                "Please use the Lichess source or import a local PGN file instead.\n\n"
-                "Attempt the Chess.com import anyway?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if reply != QMessageBox.StandardButton.Yes:
-                self.status_label.setText("Chess.com import cancelled — Chess.com import doesn't work.")
-                return
         self._last_lichess_username = username
         self._pending_import_params = (source, username, since, until, max_games)
 
@@ -723,6 +916,9 @@ class ImportPage(QWidget):
 
     @Slot(object)
     def _progress(self, job: ImportJobRecord) -> None:
+        # Progress ticks can fire hundreds of times per second; only the cheap
+        # widgets are touched here. The corpus totals, job history and games
+        # table are refreshed once, on completion, to keep the UI responsive.
         if job.total_games > 0:
             self.progress_bar.setRange(0, job.total_games)
             self.progress_bar.setValue(job.processed_games)
@@ -733,7 +929,6 @@ class ImportPage(QWidget):
             f"imported {job.imported_games} • skipped {job.skipped_games} • "
             f"positions {job.positions_added}"
         )
-        self._refresh()
 
     @Slot(object)
     def _done(self, job: ImportJobRecord) -> None:
@@ -751,6 +946,7 @@ class ImportPage(QWidget):
             if not self.player_filter_edit.text().strip():
                 self.player_filter_edit.setText(self._last_lichess_username)
         self._refresh()
+        self.import_completed.emit()
 
     @Slot(str)
     def _failed(self, message: str) -> None:
@@ -758,6 +954,7 @@ class ImportPage(QWidget):
         self._set_running(False)
         self.status_label.setText(f"Failed • {message}")
         self._refresh()
+        self.import_completed.emit()
         QMessageBox.warning(self, "Import failed", message)
 
     def is_running(self) -> bool:

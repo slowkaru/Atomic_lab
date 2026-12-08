@@ -48,6 +48,47 @@ def test_flipped_board_maps_clicks_to_rendered_square(qtbot) -> None:
     assert widget.selected_square == chess.E2
 
 
+def test_arrow_endpoints_match_square_centers_after_flip_and_resize(qtbot) -> None:
+    widget = BoardWidget()
+    qtbot.addWidget(widget)
+    move = chess.Move.from_uci("e2e4")
+    for size, orientation in (
+        ((420, 540), chess.WHITE),
+        ((700, 500), chess.WHITE),
+        ((620, 620), chess.BLACK),
+        ((960, 720), chess.BLACK),
+    ):
+        widget.resize(*size)
+        widget.set_orientation(orientation)
+        start, end = widget.arrow_endpoints(move)
+        assert start == widget.square_center(move.from_square)
+        assert end == widget.square_center(move.to_square)
+        assert start != end
+
+
+def test_explorer_board_navigation_keys_only_when_enabled(qtbot) -> None:
+    widget = BoardWidget()
+    qtbot.addWidget(widget)
+    widget.setFocus()
+
+    with qtbot.assertNotEmitted(widget.navigation_requested):
+        QTest.keyClick(widget, Qt.Key.Key_Left)
+
+    widget.explorer_navigation_enabled = True
+    with qtbot.waitSignal(widget.navigation_requested, timeout=1000) as blocker:
+        QTest.keyClick(widget, Qt.Key.Key_Left)
+    assert blocker.args == ["previous"]
+    with qtbot.waitSignal(widget.navigation_requested, timeout=1000) as blocker:
+        QTest.keyClick(widget, Qt.Key.Key_Right)
+    assert blocker.args == ["next"]
+    with qtbot.waitSignal(widget.navigation_requested, timeout=1000) as blocker:
+        QTest.keyClick(widget, Qt.Key.Key_Home)
+    assert blocker.args == ["first"]
+    with qtbot.waitSignal(widget.navigation_requested, timeout=1000) as blocker:
+        QTest.keyClick(widget, Qt.Key.Key_End)
+    assert blocker.args == ["last"]
+
+
 def test_explosion_and_best_move_are_exposed_for_rendering(qtbot) -> None:
     widget = BoardWidget()
     qtbot.addWidget(widget)
