@@ -228,7 +228,9 @@ def test_first_run_dialog_personalizes_home_greeting(qtbot, tmp_path, monkeypatc
 
 
 def test_greeting_uses_launch_history_not_tab_navigation(qtbot, tmp_path) -> None:
-    with Database(tmp_path / "greeting.db") as database:
+    db_path = tmp_path / "greeting.db"
+
+    with Database(db_path) as database:
         database.migrate()
         window = MainWindow(database, engine_path=None)
         qtbot.addWidget(window)
@@ -241,10 +243,19 @@ def test_greeting_uses_launch_history_not_tab_navigation(qtbot, tmp_path) -> Non
         for row in range(window.navigation.count()):
             window.navigation.setCurrentRow(row)
             assert window.home_page.welcome_title.accessibleName() == "Welcome, Kero!"
-        window.close()
 
-        # A brand new launch (same database) is now a returning launch.
-        returning_window = MainWindow(database, engine_path=None)
+        # The window's shutdown is asynchronous: the drain only finalizes once
+        # the database has actually closed. Wait for that barrier before the
+        # returning window is created, so the two windows never share a live
+        # database and cannot race each other's shutdown.
+        window.close()
+        qtbot.waitUntil(lambda: window._shutdown_finalized, timeout=15000)
+        assert window._shutdown_finalized
+
+    # A brand new launch (same database file, reopened) is a returning launch.
+    with Database(db_path) as returning_database:
+        returning_database.migrate()
+        returning_window = MainWindow(returning_database, engine_path=None)
         qtbot.addWidget(returning_window)
         assert returning_window.home_page.welcome_title.accessibleName() == "Welcome back, Kero!"
 

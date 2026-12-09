@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import sys
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QSize, QThreadPool, QTimer, Qt, Slot
+from PySide6.QtCore import QPoint, QSize, QThreadPool, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPen, QPixmap, QPolygon
 from PySide6.QtWidgets import (
     QApplication,
@@ -44,6 +45,7 @@ from atomic_lab.storage.database import (
     MIGRATION_UPGRADE_ENABLED,
     SCHEMA_VERSION,
     Database,
+    SharedReadersBusy,
     peek_database_state,
     requires_protected_upgrade,
 )
@@ -52,6 +54,14 @@ from atomic_lab.storage.self_test import run_storage_self_test
 
 
 LOGGER = logging.getLogger(__name__)
+
+# Phase 10K.4: application shutdown uses a shorter, bounded database-close
+# timeout than the default drain, and retries on a single-shot timer while any
+# reader/independent connection has not yet released its lease.  The application
+# never accepts the final close event, and never exits, with the database open.
+SHUTDOWN_DB_CLOSE_TIMEOUT = 0.5
+SHUTDOWN_DB_CLOSE_RETRY_MS = 500
+
 
 
 def _navigation_icon(name: str) -> QIcon:
@@ -140,6 +150,24 @@ class MainWindow(QMainWindow):
         # the GUI thread, and only once the window is on screen (see
         # ``start_background_maintenance``).
         self._maintenance_started = False
+        # Phase 10K.2: central shutdown gate.
+        # ``_shutting_down`` is set before any worker or callback may check it;
+        # ``_shutdown_pending`` is True while we are waiting for the async drain
+        # to complete so that a second close request does not start a duplicate
+        # sequence.
+        self._shutting_down = False
+        self._shutdown_pending = False
+        # Phase 10K.4: ``_shutdown_finalized`` is set only once the database has
+        # closed successfully, immediately before the window is allowed to
+        # close; it is what makes the re-entrant closeEvent accept the event.
+        self._shutdown_finalized = False
+        # Guards against scheduling more than one database-close retry at a time.
+        self._db_close_retry_scheduled = False
+        # Timer used to poll the async drain during shutdown without blocking
+        # the GUI event loop.  Created once; started only during shutdown.
+        self._shutdown_poll_timer = QTimer(self)
+        self._shutdown_poll_timer.setInterval(100)
+        self._shutdown_poll_timer.timeout.connect(self._poll_shutdown_drain)
         self._reconciliation_cancel: threading.Event | None = None
         self._reconciliation_pool: QThreadPool | None = None
         self.credentials = CredentialStore()
@@ -368,7 +396,7 @@ class MainWindow(QMainWindow):
         checkpoint. Idempotent: a second call does nothing, and a database with
         nothing to reconcile never starts a worker at all.
         """
-        if self._maintenance_started:
+        if self._maintenance_started or self._shutting_down:
             return
         self._maintenance_started = True
         if not self.database.coverage_reconciliation_needed():
@@ -377,11 +405,13 @@ class MainWindow(QMainWindow):
         self._reconciliation_pool = QThreadPool(self)
         self._reconciliation_pool.setMaxThreadCount(1)
         self._launch_reconciliation()
-
     def _launch_reconciliation(self) -> None:
         cancel = self._reconciliation_cancel
         pool = self._reconciliation_pool
         if cancel is None or pool is None:
+            return
+        # Phase 10K.2: never start a new maintenance worker once shutdown begins.
+        if self._shutting_down:
             return
 
         def reconcile() -> bool:
@@ -414,6 +444,9 @@ class MainWindow(QMainWindow):
         LOGGER.error("Explorer coverage reconciliation did not finish: %s", message)
         self._reconciliation_cancel = None
         self._reconciliation_pool = None
+        # Phase 10K.2: suppress follow-up messages if shutdown already started.
+        if self._shutting_down:
+            return
         self.statusBar().showMessage(
             "Explorer data preparation could not finish; it will resume "
             "automatically next time.",
@@ -421,20 +454,24 @@ class MainWindow(QMainWindow):
         )
 
     def _stop_background_maintenance(self) -> None:
-        """Cancel the maintenance worker and wait for it to stop touching the DB.
+        """Cancel the maintenance worker cooperatively.
 
-        The cancel event makes :meth:`Database.drive_coverage_reconciliation`
-        stop before its next batch; the committed checkpoint and maintenance
-        state are left intact so the next launch resumes the pass.
+        Sets the cancel event so :meth:`Database.drive_coverage_reconciliation`
+        stops before its next batch.  The pool is cleared (queued but not yet
+        started workers are dropped) but we do *not* call ``waitForDone`` here:
+        doing so on the GUI thread blocks the event loop.  The shutdown drain
+        timer (``_poll_shutdown_drain``) confirms the pool is idle before the
+        database is closed.
         """
         if self._reconciliation_cancel is not None:
             self._reconciliation_cancel.set()
         pool = self._reconciliation_pool
         if pool is not None:
             pool.clear()
-            pool.waitForDone()
-        self._reconciliation_cancel = None
-        self._reconciliation_pool = None
+        # ``_reconciliation_cancel`` / ``_reconciliation_pool`` are cleared by
+        # ``_on_reconciliation_done`` / ``_on_reconciliation_failed`` once the
+        # worker delivers its result signal.  During shutdown the drain timer
+        # checks ``activeThreadCount()`` before proceeding.
 
     def apply_appearance(self, appearance: AppearanceSettings) -> None:
         self.appearance = appearance
@@ -692,30 +729,216 @@ class MainWindow(QMainWindow):
             if box.clickedButton() is open_analysis:
                 self._on_open_game_in_analysis(pgn_text, headers)
 
-    def closeEvent(self, event) -> None:
-        if (
-            self.import_page.is_running()
-            or self.training_page.is_generating()
-            or self.settings_page.is_storage_busy()
-        ):
-            self.import_page.cancel()
-            self.training_page.cancel()
-            # A cancellable storage task stops before its next checkpoint; a
-            # restoration is allowed to reach its atomic conclusion rather than
-            # being interrupted mid-replacement.
-            self.settings_page.request_storage_cancel()
-            self.statusBar().showMessage("Cancelling background work before exit…", 3000)
-            QTimer.singleShot(150, self.close)
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        # Phase 10K.4: once the database has closed the shutdown is finalized and
+        # the re-entrant close (raised by ``_complete_shutdown``) is accepted.
+        if self._shutdown_finalized:
+            event.accept()
+            return
+        # Phase 10K.2/10K.4: a close request while the async drain is already
+        # running is a duplicate and must be ignored outright -- it must never
+        # clear the pending state or restart the drain sequence.
+        if self._shutdown_pending:
             event.ignore()
             return
+
+        # Raise the central gate: from this point no new worker may be launched
+        # by any page, and no completion callback may schedule follow-up work.
+        self._shutting_down = True
+        self._shutdown_pending = True
+
+        # Request cooperative cancellation on every running worker.
+        self.import_page.notify_shutdown()
+        self.training_page.notify_shutdown()
+        self.settings_page.notify_shutdown()
         self._stop_background_maintenance()
-        self.settings_page.shutdown_storage()
+        self.explore_page.notify_shutdown()
+        self.review_page.notify_shutdown()
+        self.analysis_page.notify_shutdown()
+
+        self.statusBar().showMessage("Finishing background work before exit…", 0)
+        # Kick off the asynchronous drain loop; event loop stays responsive.
+        self._shutdown_poll_timer.start()
+        event.ignore()
+
+    def _workers_active(self) -> bool:
+        """Return True if any worker pool still has running threads."""
+        reconciliation_pool = self._reconciliation_pool
+        if reconciliation_pool is not None and reconciliation_pool.activeThreadCount() > 0:
+            return True
+        if self.import_page.is_running():
+            return True
+        if self.training_page.is_generating():
+            return True
+        if self.settings_page.is_storage_busy():
+            return True
+        if self.explore_page.is_running():
+            return True
+        if self.review_page.is_running():
+            return True
+        if self.analysis_page.is_running():
+            return True
+        return False
+
+    def _poll_shutdown_drain(self) -> None:
+        """Called by the shutdown poll timer every 100 ms.
+
+        Waits for all workers to become idle, then finalizes the pages and
+        attempts database closure.  The window is only allowed to close once the
+        database has really closed; ``SharedReadersBusy`` and unexpected close
+        failures keep the shutdown pending and schedule another attempt.
+        """
+        if self._workers_active():
+            # Still draining; keep polling.
+            return
+
+        # All workers finished.  Stop the timer and do the synchronous teardown.
+        self._shutdown_poll_timer.stop()
+
+        # Finalize pages (closes engine services, etc.) without blocking on pools.
         self.analysis_page.close()
         self.review_page.close()
         self.import_page.close()
         self.explore_page.close()
         self.training_page.close()
-        super().closeEvent(event)
+
+        self._finalize_database_and_close()
+
+    def _finalize_database_and_close(self) -> None:
+        """First shutdown attempt: the drain finished, so run the close sequence.
+
+        Phase 10K.4, Part E: retry any independent connection whose physical
+        close previously failed *before* the shared connection is closed.  The
+        helper never blocks, never forces a reader count to change and is safe on
+        the GUI thread; a failed retry or an unresolved connection simply leaves
+        shutdown pending.
+
+        Phase 10K.4, Part B: the shutdown stays pending until the database has
+        really closed.  A transient ``SharedReadersBusy`` schedules another
+        attempt, and an unexpected exception logs the full traceback, keeps
+        shutdown pending, reports a non-modal status message and offers the same
+        controlled retry path -- the application never silently exits with the
+        database still open.
+
+        Phase 10K.4R: this and every retry (:meth:`_retry_database_close`) share
+        the single :meth:`_attempt_database_close` sequence, so the initial
+        attempt and each retry always repeat the unresolved-connection cleanup
+        before attempting the shared close.
+        """
+        self._attempt_database_close()
+
+    def _attempt_database_close(self) -> None:
+        """One complete shutdown close attempt, shared by the initial drain and
+        every retry.
+
+        The sequence is identical on the first attempt and on each retry:
+
+        1. Retry cleanup of already-registered failed independent connections
+           (:meth:`Database.cleanup_unresolved_connections`).
+        2. If any connection is *still* unresolved, do not touch the shared
+           connection at all; keep shutdown pending and schedule another retry.
+        3. Otherwise attempt the bounded shared ``Database.close``.
+        4. ``SharedReadersBusy`` or an unexpected exception also keeps shutdown
+           pending and schedules another retry.
+        5. Only a successful close lets :meth:`_complete_shutdown` run.
+
+        Reader counts are never decremented artificially and no unresolved handle
+        is ever force-closed: cleanup drops a handle only once its physical close
+        has really succeeded, so the application can never report a completed
+        shutdown while an independent connection remains open.
+        """
+        try:
+            unresolved = self.database.cleanup_unresolved_connections()
+        except Exception as exc:  # noqa: BLE001 - keep shutdown pending
+            LOGGER.exception("Failed to clean up unresolved database connections")
+            self._report_database_close_failure(exc)
+            self._schedule_database_close_retry()
+            return
+
+        if unresolved:
+            # A registered independent connection is still physically open.  Its
+            # reader lease keeps the shared close from succeeding, so do not even
+            # attempt it and never report a completed shutdown.
+            LOGGER.warning(
+                "Database shutdown: %s unresolved connection(s) remain; "
+                "scheduling another cleanup and close attempt", unresolved)
+            self._schedule_database_close_retry()
+            return
+
+        try:
+            self._close_database_once()
+        except SharedReadersBusy as exc:
+            LOGGER.warning(
+                "Database readers still active at shutdown; scheduling another "
+                "close attempt: %s", exc)
+            self._schedule_database_close_retry()
+            return
+        except Exception as exc:  # noqa: BLE001 - keep shutdown pending
+            LOGGER.exception("Unexpected failure while closing the database at shutdown")
+            self._report_database_close_failure(exc)
+            self._schedule_database_close_retry()
+            return
+
+        # Database closed successfully: allow the window to actually close now.
+        self._complete_shutdown()
+
+    def _close_database_once(self) -> None:
+        """Attempt one database close, using the shorter shutdown timeout.
+
+        The timeout is only passed when the database implementation accepts it,
+        so a database (or a test double) exposing the legacy zero-argument
+        ``close()`` keeps working unchanged.
+        """
+        close = self.database.close
+        try:
+            parameters = inspect.signature(close).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        if "timeout" in parameters:
+            close(timeout=SHUTDOWN_DB_CLOSE_TIMEOUT)
+        else:
+            close()
+
+    def _schedule_database_close_retry(self) -> None:
+        """Schedule one more close attempt without ever duplicating the timer."""
+        if self._db_close_retry_scheduled:
+            return
+        self._db_close_retry_scheduled = True
+        QTimer.singleShot(SHUTDOWN_DB_CLOSE_RETRY_MS, self._retry_database_close)
+
+    def _retry_database_close(self) -> None:
+        """Single-shot timer callback: repeat the full shutdown close attempt.
+
+        Phase 10K.4R: every retry re-runs the unresolved-connection cleanup via
+        :meth:`_attempt_database_close`, so a handle that failed to close on the
+        first attempt (and on earlier retries) is retried until it really closes.
+        Only one attempt runs at a time; the retry is re-armed only after this
+        attempt fails to complete the shutdown.
+        """
+        self._db_close_retry_scheduled = False
+        if self._shutdown_finalized:
+            return
+        self._attempt_database_close()
+
+    def _report_database_close_failure(self, exc: Exception) -> None:
+        """Report a non-modal status message for an unexpected close failure."""
+        self.statusBar().showMessage(
+            "The database could not be closed cleanly yet "
+            f"({type(exc).__name__}); retrying before exit…", 0)
+
+    def _complete_shutdown(self) -> None:
+        """Finalize shutdown after the database has closed successfully."""
+        if self._shutdown_finalized:
+            return
+        # Mark the shutdown finalized *before* asking Qt to close: the resulting
+        # re-entrant closeEvent must accept the event instead of starting the
+        # whole drain sequence over again.  Pending state is cleared only here,
+        # after a successful close -- never on a failed attempt.
+        self._shutdown_finalized = True
+        self._db_close_retry_scheduled = False
+        self._shutdown_pending = False
+        # Let Qt close the window normally now.
+        self.close()
 
 
 def database_path() -> Path:
@@ -736,6 +959,28 @@ def _self_test_report_path(argv: list[str]) -> str | None:
         if argument.startswith("--self-test="):
             return argument.split("=", 1)[1]
     return None
+
+
+def _close_database_safely(database: Database) -> None:
+    """Close the shared database at shutdown, tolerating a reader-drain timeout.
+
+    Phase 10K.2: :meth:`Database.close` raises :class:`SharedReadersBusy` when
+    readers have not drained within its bounded wait.  At process exit there is
+    nobody left to retry -- the OS reclaims the handle -- so a deferred drain is
+    logged rather than propagated.  Calling close on an already-closed connection
+    is also handled gracefully.
+    """
+    try:
+        database.close()
+    except SharedReadersBusy as exc:
+        LOGGER.error(
+            "Database could not be closed cleanly at shutdown (a shared reader was "
+            "still active); leaving the connection intact for the OS to reclaim: %s",
+            exc,
+        )
+    except Exception:
+        # Ignore double-close or other post-shutdown errors.
+        pass
 
 
 def main() -> int:
@@ -781,7 +1026,7 @@ def main() -> int:
             )
     except Exception as exc:
         QMessageBox.critical(None, "Atomic Lab database error", str(exc))
-        database.close()
+        _close_database_safely(database)
         return 1
     window = MainWindow(database, find_engine(), first_run=True)
     if hasattr(window, 'setWindowIcon'):
@@ -795,7 +1040,7 @@ def main() -> int:
     # the background instead of blocking startup.
     window.start_background_maintenance()
     result = app.exec()
-    database.close()
+    _close_database_safely(database)
     return result
 
 

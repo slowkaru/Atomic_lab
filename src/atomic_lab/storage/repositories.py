@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from dataclasses import dataclass
@@ -355,29 +356,33 @@ class GameRepository:
             connection.execute("DELETE FROM games WHERE id = ?", (game_id,))
 
     def get(self, game_id: int) -> GameRecord | None:
-        row = self.database.connection.execute("SELECT * FROM games WHERE id = ?", (game_id,)).fetchone()
+        with self.database.shared_read() as connection:
+            row = connection.execute("SELECT * FROM games WHERE id = ?", (game_id,)).fetchone()
         return GameRecord(**dict(row)) if row is not None else None
 
     def recent(self, limit: int = 50) -> list[GameRecord]:
-        rows = self.database.connection.execute(
-            "SELECT * FROM games ORDER BY id DESC LIMIT ?", (limit,)
-        ).fetchall()
+        with self.database.shared_read() as connection:
+            rows = connection.execute(
+                "SELECT * FROM games ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
         return [GameRecord(**dict(row)) for row in rows]
 
     def analyzed_games(self, limit: int = 100) -> list[GameRecord]:
-        rows = self.database.connection.execute(
-            """
-            SELECT g.* FROM games g
-            WHERE EXISTS (SELECT 1 FROM move_analyses m WHERE m.game_id = g.id)
-            ORDER BY g.id DESC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
+        with self.database.shared_read() as connection:
+            rows = connection.execute(
+                """
+                SELECT g.* FROM games g
+                WHERE EXISTS (SELECT 1 FROM move_analyses m WHERE m.game_id = g.id)
+                ORDER BY g.id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
         return [GameRecord(**dict(row)) for row in rows]
 
     def count(self) -> int:
-        return int(self.database.connection.execute("SELECT COUNT(*) FROM games").fetchone()[0])
+        with self.database.shared_read() as connection:
+            return int(connection.execute("SELECT COUNT(*) FROM games").fetchone()[0])
 
 
 class ImportRepository:
@@ -445,15 +450,17 @@ class ImportRepository:
             )
 
     def get_job(self, job_id: int) -> ImportJobRecord | None:
-        row = self.database.connection.execute(
-            "SELECT * FROM import_jobs WHERE id = ?", (job_id,)
-        ).fetchone()
+        with self.database.shared_read() as connection:
+            row = connection.execute(
+                "SELECT * FROM import_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
         return ImportJobRecord(**dict(row)) if row is not None else None
 
     def list_jobs(self, limit: int = 50) -> list[ImportJobRecord]:
-        rows = self.database.connection.execute(
-            "SELECT * FROM import_jobs ORDER BY id DESC LIMIT ?", (limit,)
-        ).fetchall()
+        with self.database.shared_read() as connection:
+            rows = connection.execute(
+                "SELECT * FROM import_jobs ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
         return [ImportJobRecord(**dict(row)) for row in rows]
 
     def latest_resumable(self, source_kind: str | None = None) -> ImportJobRecord | None:
@@ -463,7 +470,8 @@ class ImportRepository:
             query += " AND source_kind = ?"
             params.append(source_kind)
         query += " ORDER BY id DESC LIMIT 1"
-        row = self.database.connection.execute(query, params).fetchone()
+        with self.database.shared_read() as connection:
+            row = connection.execute(query, params).fetchone()
         return ImportJobRecord(**dict(row)) if row is not None else None
 
     def add_game(
@@ -651,15 +659,15 @@ class ImportRepository:
             return int(cursor.rowcount)
 
     def corpus_stats(self) -> CorpusStats:
-        connection = self.database.connection
-        jobs = int(connection.execute("SELECT COUNT(*) FROM import_jobs").fetchone()[0])
-        games = int(connection.execute("SELECT COUNT(*) FROM imported_games").fetchone()[0])
-        positions = int(connection.execute("SELECT COUNT(*) FROM imported_positions").fetchone()[0])
-        quizzed = int(
-            connection.execute(
-                "SELECT COUNT(*) FROM quizzes WHERE source_position_id IS NOT NULL"
-            ).fetchone()[0]
-        )
+        with self.database.shared_read() as connection:
+            jobs = int(connection.execute("SELECT COUNT(*) FROM import_jobs").fetchone()[0])
+            games = int(connection.execute("SELECT COUNT(*) FROM imported_games").fetchone()[0])
+            positions = int(connection.execute("SELECT COUNT(*) FROM imported_positions").fetchone()[0])
+            quizzed = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM quizzes WHERE source_position_id IS NOT NULL"
+                ).fetchone()[0]
+            )
         return CorpusStats(jobs=jobs, games=games, positions=positions, quizzed_positions=quizzed)
 
     def sample_positions(
@@ -676,27 +684,28 @@ class ImportRepository:
                 WHERE quizzes.source_position_id = imported_positions.id
             )
         """ if exclude_quizzed else ""
-        maximum = int(
-            self.database.connection.execute(
-                "SELECT COALESCE(MAX(id), 0) FROM imported_positions"
-            ).fetchone()[0]
-        )
-        if maximum == 0:
+        with self.database.shared_read() as connection:
+            maximum = int(
+                connection.execute(
+                    "SELECT COALESCE(MAX(id), 0) FROM imported_positions"
+                ).fetchone()[0]
+            )
+            if maximum == 0:
+                return []
+            start = int(connection.execute("SELECT ABS(RANDOM()) % ?", (maximum,)).fetchone()[0])
+            for lower_bound in (max(1, start), 1):
+                rows = connection.execute(
+                    f"""
+                    SELECT * FROM imported_positions
+                    WHERE id >= ? {quiz_filter}
+                    ORDER BY id
+                    LIMIT ?
+                    """,
+                    (lower_bound, limit),
+                ).fetchall()
+                if rows:
+                    return [ImportedPositionRecord(**dict(row)) for row in rows]
             return []
-        start = int(self.database.connection.execute("SELECT ABS(RANDOM()) % ?", (maximum,)).fetchone()[0])
-        for lower_bound in (max(1, start), 1):
-            rows = self.database.connection.execute(
-                f"""
-                SELECT * FROM imported_positions
-                WHERE id >= ? {quiz_filter}
-                ORDER BY id
-                LIMIT ?
-                """,
-                (lower_bound, limit),
-            ).fetchall()
-            if rows:
-                return [ImportedPositionRecord(**dict(row)) for row in rows]
-        return []
 
     def games_for_player(
         self,
@@ -720,22 +729,24 @@ class ImportRepository:
             params = [normalized, normalized]
         analyzed_clause = "AND analyzed_game_id IS NULL" if unanalyzed_only else ""
         params.append(limit)
-        rows = self.database.connection.execute(
-            f"""
-            SELECT * FROM imported_games
-            WHERE {color_clause} {analyzed_clause}
-            ORDER BY COALESCE(played_at, 0) DESC, id DESC
-            LIMIT ?
-            """,
-            params,
-        ).fetchall()
+        with self.database.shared_read() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM imported_games
+                WHERE {color_clause} {analyzed_clause}
+                ORDER BY COALESCE(played_at, 0) DESC, id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
         return [ImportedGameRecord(**dict(row)) for row in rows]
 
     def positions_for_game(self, game_id: int) -> list[ImportedPositionRecord]:
-        rows = self.database.connection.execute(
-            "SELECT * FROM imported_positions WHERE game_id = ? ORDER BY ply ASC",
-            (game_id,),
-        ).fetchall()
+        with self.database.shared_read() as connection:
+            rows = connection.execute(
+                "SELECT * FROM imported_positions WHERE game_id = ? ORDER BY ply ASC",
+                (game_id,),
+            ).fetchall()
         return [ImportedPositionRecord(**dict(row)) for row in rows]
 
     def mark_game_analyzed(self, imported_game_id: int, analyzed_game_id: int) -> None:
@@ -778,9 +789,10 @@ class ImportRepository:
         source_kind: str | None = None,
     ) -> int:
         where, params = self._imported_game_filters(username, source_kind)
-        row = self.database.connection.execute(
-            f"SELECT COUNT(*) FROM imported_games {where}", params
-        ).fetchone()
+        with self.database.shared_read() as connection:
+            row = connection.execute(
+                f"SELECT COUNT(*) FROM imported_games {where}", params
+            ).fetchone()
         return int(row[0]) if row is not None else 0
 
     def list_imported_games(
@@ -816,41 +828,44 @@ class ImportRepository:
             cursor_clause = ""
         columns = self._GAME_LIST_COLUMNS if not include_pgn else "*"
         params.append(limit)
-        rows = self.database.connection.execute(
-            f"""
-            SELECT {columns} FROM imported_games
-            {where} {cursor_clause}
-            ORDER BY COALESCE(played_at, 0) DESC, id DESC
-            LIMIT ?
-            """,
-            params,
-        ).fetchall()
+        with self.database.shared_read() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT {columns} FROM imported_games
+                {where} {cursor_clause}
+                ORDER BY COALESCE(played_at, 0) DESC, id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
         return [ImportedGameRecord(**dict(row)) for row in rows]
 
     def get_imported_game(self, imported_game_id: int) -> ImportedGameRecord | None:
-        row = self.database.connection.execute(
-            "SELECT * FROM imported_games WHERE id = ?",
-            (imported_game_id,),
-        ).fetchone()
+        with self.database.shared_read() as connection:
+            row = connection.execute(
+                "SELECT * FROM imported_games WHERE id = ?",
+                (imported_game_id,),
+            ).fetchone()
         return ImportedGameRecord(**dict(row)) if row is not None else None
 
     def distinct_players(self, limit: int = 50) -> list[str]:
-        rows = self.database.connection.execute(
-            """
-            SELECT name FROM (
-                SELECT white AS name FROM imported_games WHERE white IS NOT NULL AND white != ''
-                UNION
-                SELECT black AS name FROM imported_games WHERE black IS NOT NULL AND black != ''
-                UNION
-                SELECT white AS name FROM games WHERE white IS NOT NULL AND white != '' AND white != 'White'
-                UNION
-                SELECT black AS name FROM games WHERE black IS NOT NULL AND black != '' AND black != 'Black'
-            )
-            ORDER BY LOWER(name) ASC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
+        with self.database.shared_read() as connection:
+            rows = connection.execute(
+                """
+                SELECT name FROM (
+                    SELECT white AS name FROM imported_games WHERE white IS NOT NULL AND white != ''
+                    UNION
+                    SELECT black AS name FROM imported_games WHERE black IS NOT NULL AND black != ''
+                    UNION
+                    SELECT white AS name FROM games WHERE white IS NOT NULL AND white != '' AND white != 'White'
+                    UNION
+                    SELECT black AS name FROM games WHERE black IS NOT NULL AND black != '' AND black != 'Black'
+                )
+                ORDER BY LOWER(name) ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
         return [str(row["name"]) for row in rows]
 
 
@@ -859,10 +874,11 @@ class MoveRepository:
         self.database = database
 
     def _resolve_player_info(self, game_id: int, ply: int) -> tuple[str | None, str | None, int]:
-        row = self.database.connection.execute(
-            "SELECT white, black, source, pgn FROM games WHERE id = ?",
-            (game_id,),
-        ).fetchone()
+        with self.database.shared_read() as connection:
+            row = connection.execute(
+                "SELECT white, black, source, pgn FROM games WHERE id = ?",
+                (game_id,),
+            ).fetchone()
         if row is None:
             return None, None, 0
         player_name = str(row["white"] if ply % 2 == 1 else row["black"]).strip()
@@ -999,15 +1015,17 @@ class MoveRepository:
             return cursor.rowcount if cursor.rowcount is not None else 0
 
     def for_game(self, game_id: int) -> list[MoveAnalysisRecord]:
-        rows = self.database.connection.execute(
-            "SELECT * FROM move_analyses WHERE game_id = ? ORDER BY ply", (game_id,)
-        ).fetchall()
+        with self.database.shared_read() as connection:
+            rows = connection.execute(
+                "SELECT * FROM move_analyses WHERE game_id = ? ORDER BY ply", (game_id,)
+            ).fetchall()
         return [MoveAnalysisRecord(**dict(row)) for row in rows]
 
     def get(self, move_id: int) -> MoveAnalysisRecord | None:
-        row = self.database.connection.execute(
-            "SELECT * FROM move_analyses WHERE id = ?", (move_id,)
-        ).fetchone()
+        with self.database.shared_read() as connection:
+            row = connection.execute(
+                "SELECT * FROM move_analyses WHERE id = ?", (move_id,)
+            ).fetchone()
         return MoveAnalysisRecord(**dict(row)) if row is not None else None
 
     def search(
@@ -1051,7 +1069,8 @@ class MoveRepository:
             params.extend([like] * 6)
         query += " ORDER BY id DESC LIMIT ?"
         params.append(limit)
-        rows = self.database.connection.execute(query, params).fetchall()
+        with self.database.shared_read() as connection:
+            rows = connection.execute(query, params).fetchall()
         return [MoveAnalysisRecord(**dict(row)) for row in rows]
 
     def update_annotations(
@@ -1113,7 +1132,8 @@ class MoveRepository:
             query += " AND is_main_player = ?"
             params.append(is_main_player)
         query += " ORDER BY LOWER(player_username) ASC"
-        rows = self.database.connection.execute(query, params).fetchall()
+        with self.database.shared_read() as connection:
+            rows = connection.execute(query, params).fetchall()
         return [str(row["player_username"]) for row in rows]
 
     def recurring_categories(
@@ -1139,8 +1159,9 @@ class MoveRepository:
             ORDER BY count DESC, category ASC
         """
         params.append(min_count)
-        db_connection = connection if connection is not None else self.database.connection
-        rows = db_connection.execute(query, params).fetchall()
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
+        with lease as db_connection:
+            rows = db_connection.execute(query, params).fetchall()
         return [CategoryCount(category=row["category"], count=int(row["count"])) for row in rows]
 
     def training_candidates(
@@ -1164,7 +1185,8 @@ class MoveRepository:
             params.append(is_main_player)
         query += " ORDER BY eval_loss DESC, id DESC LIMIT ?"
         params.append(limit)
-        rows = self.database.connection.execute(query, params).fetchall()
+        with self.database.shared_read() as connection:
+            rows = connection.execute(query, params).fetchall()
         return [MoveAnalysisRecord(**dict(row)) for row in rows]
 
     def mistakes_by_player_color(
@@ -1186,9 +1208,10 @@ class MoveRepository:
             ORDER BY eval_loss DESC, ply ASC
             LIMIT ?
         """
-        rows = self.database.connection.execute(
-            query, (game_id, ply_parity, limit)
-        ).fetchall()
+        with self.database.shared_read() as connection:
+            rows = connection.execute(
+                query, (game_id, ply_parity, limit)
+            ).fetchall()
         return [MoveAnalysisRecord(**dict(row)) for row in rows]
 
     def mistakes_by_username(
@@ -1231,24 +1254,25 @@ class MoveRepository:
                 " OR (LOWER(TRIM(g.black)) = :username AND m.ply % 2 = 0"
                 " AND LOWER(TRIM(g.white)) <> :username)"
             )
-        rows = self.database.connection.execute(
-            f"""
-            SELECT m.*, g.white AS source_white, g.black AS source_black,
-                   g.result AS source_result
-            FROM move_analyses AS m
-            JOIN games AS g ON g.id = m.game_id
-            WHERE m.classification IN ('inaccuracy', 'mistake', 'blunder')
-              AND {recent_clause}
-              AND ({parity_clause})
-            ORDER BY m.eval_loss DESC, g.id DESC, m.ply ASC
-            LIMIT :mistake_limit
-            """,
-            {
-                "username": normalized,
-                "game_window": int(game_window),
-                "mistake_limit": int(mistake_limit),
-            },
-        ).fetchall()
+        with self.database.shared_read() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT m.*, g.white AS source_white, g.black AS source_black,
+                       g.result AS source_result
+                FROM move_analyses AS m
+                JOIN games AS g ON g.id = m.game_id
+                WHERE m.classification IN ('inaccuracy', 'mistake', 'blunder')
+                  AND {recent_clause}
+                  AND ({parity_clause})
+                ORDER BY m.eval_loss DESC, g.id DESC, m.ply ASC
+                LIMIT :mistake_limit
+                """,
+                {
+                    "username": normalized,
+                    "game_window": int(game_window),
+                    "mistake_limit": int(mistake_limit),
+                },
+            ).fetchall()
         results: list[PlayerMistakeRow] = []
         for row in rows:
             data = dict(row)
@@ -1279,23 +1303,24 @@ class MoveRepository:
         and the opponent rating is taken from the linked imported game when the
         account/game metadata makes it available.
         """
-        db_connection = connection if connection is not None else self.database.connection
-        rows = db_connection.execute(
-            """
-            SELECT m.game_id, m.ply, m.position_fen, m.san, m.classification,
-                   m.eval_loss, m.is_main_player,
-                   g.white AS game_white, g.black AS game_black, g.created_at AS game_created_at,
-                   ig.white AS imported_white, ig.black AS imported_black,
-                   ig.white_elo, ig.black_elo, ig.date_played, ig.played_at
-            FROM move_analyses AS m
-            JOIN games AS g ON g.id = m.game_id
-            LEFT JOIN imported_games AS ig ON ig.analyzed_game_id = g.id
-            WHERE m.classification IN ('blunder', 'mistake', 'inaccuracy')
-            ORDER BY m.id DESC
-            LIMIT ?
-            """,
-            (int(limit),),
-        ).fetchall()
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
+        with lease as db_connection:
+            rows = db_connection.execute(
+                """
+                SELECT m.game_id, m.ply, m.position_fen, m.san, m.classification,
+                       m.eval_loss, m.is_main_player,
+                       g.white AS game_white, g.black AS game_black, g.created_at AS game_created_at,
+                       ig.white AS imported_white, ig.black AS imported_black,
+                       ig.white_elo, ig.black_elo, ig.date_played, ig.played_at
+                FROM move_analyses AS m
+                JOIN games AS g ON g.id = m.game_id
+                LEFT JOIN imported_games AS ig ON ig.analyzed_game_id = g.id
+                WHERE m.classification IN ('blunder', 'mistake', 'inaccuracy')
+                ORDER BY m.id DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
         results: list[RecentMistake] = []
         for row in rows:
             ply = int(row["ply"])
@@ -1328,52 +1353,52 @@ class StatisticsRepository:
         self.database = database
 
     def summary(self) -> StatisticsSummary:
-        connection = self.database.connection
-        total_games = int(connection.execute("SELECT COUNT(*) FROM games").fetchone()[0])
-        total_moves = int(connection.execute("SELECT COUNT(*) FROM move_analyses").fetchone()[0])
-        mistakes = int(
-            connection.execute(
-                "SELECT COUNT(*) FROM move_analyses WHERE classification = 'mistake'"
-            ).fetchone()[0]
-        )
-        blunders = int(
-            connection.execute(
-                "SELECT COUNT(*) FROM move_analyses WHERE classification = 'blunder'"
-            ).fetchone()[0]
-        )
-        average_accuracy = float(
-            connection.execute(
+        with self.database.shared_read() as connection:
+            total_games = int(connection.execute("SELECT COUNT(*) FROM games").fetchone()[0])
+            total_moves = int(connection.execute("SELECT COUNT(*) FROM move_analyses").fetchone()[0])
+            mistakes = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM move_analyses WHERE classification = 'mistake'"
+                ).fetchone()[0]
+            )
+            blunders = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM move_analyses WHERE classification = 'blunder'"
+                ).fetchone()[0]
+            )
+            average_accuracy = float(
+                connection.execute(
+                    """
+                    SELECT COALESCE(AVG(MAX(0.0, 100.0 - MIN(eval_loss, 500) / 5.0)), 0.0)
+                    FROM move_analyses
+                    """
+                ).fetchone()[0]
+            )
+            category_rows = connection.execute(
                 """
-                SELECT COALESCE(AVG(MAX(0.0, 100.0 - MIN(eval_loss, 500) / 5.0)), 0.0)
+                SELECT mistake_category, COUNT(*) AS count
                 FROM move_analyses
+                WHERE classification IN ('mistake', 'blunder')
+                  AND mistake_category IS NOT NULL
+                GROUP BY mistake_category
+                ORDER BY count DESC, mistake_category ASC
                 """
-            ).fetchone()[0]
-        )
-        category_rows = connection.execute(
-            """
-            SELECT mistake_category, COUNT(*) AS count
-            FROM move_analyses
-            WHERE classification IN ('mistake', 'blunder')
-              AND mistake_category IS NOT NULL
-            GROUP BY mistake_category
-            ORDER BY count DESC, mistake_category ASC
-            """
-        ).fetchall()
-        category_counts = {row["mistake_category"]: int(row["count"]) for row in category_rows}
-        trend_rows = connection.execute(
-            """
-            SELECT DATE(created_at) AS day,
-                   AVG(MAX(0.0, 100.0 - MIN(eval_loss, 500) / 5.0)) AS accuracy
-            FROM move_analyses
-            GROUP BY DATE(created_at)
-            ORDER BY day ASC
-            """
-        ).fetchall()
-        trend = tuple(
-            AccuracyPoint(date=row["day"], accuracy=round(float(row["accuracy"]), 2))
-            for row in trend_rows
-        )
-        improvement = round(trend[-1].accuracy - trend[0].accuracy, 2) if len(trend) > 1 else 0.0
+            ).fetchall()
+            category_counts = {row["mistake_category"]: int(row["count"]) for row in category_rows}
+            trend_rows = connection.execute(
+                """
+                SELECT DATE(created_at) AS day,
+                       AVG(MAX(0.0, 100.0 - MIN(eval_loss, 500) / 5.0)) AS accuracy
+                FROM move_analyses
+                GROUP BY DATE(created_at)
+                ORDER BY day ASC
+                """
+            ).fetchall()
+            trend = tuple(
+                AccuracyPoint(date=row["day"], accuracy=round(float(row["accuracy"]), 2))
+                for row in trend_rows
+            )
+            improvement = round(trend[-1].accuracy - trend[0].accuracy, 2) if len(trend) > 1 else 0.0
         return StatisticsSummary(
             total_games=total_games,
             total_moves=total_moves,
@@ -1389,35 +1414,38 @@ class StatisticsRepository:
         self, *, connection: sqlite3.Connection | None = None
     ) -> int:
         """Number of distinct games that have at least one stored move analysis."""
-        db_connection = connection if connection is not None else self.database.connection
-        row = db_connection.execute(
-            "SELECT COUNT(DISTINCT game_id) FROM move_analyses"
-        ).fetchone()
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
+        with lease as db_connection:
+            row = db_connection.execute(
+                "SELECT COUNT(DISTINCT game_id) FROM move_analyses"
+            ).fetchone()
         return int(row[0])
 
     def quiz_totals(
         self, *, connection: sqlite3.Connection | None = None
     ) -> tuple[int, int]:
         """Return ``(attempts, correct)`` across all stored quiz attempts."""
-        db_connection = connection if connection is not None else self.database.connection
-        row = db_connection.execute(
-            "SELECT COUNT(*), COALESCE(SUM(correct), 0) FROM quiz_attempts"
-        ).fetchone()
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
+        with lease as db_connection:
+            row = db_connection.execute(
+                "SELECT COUNT(*), COALESCE(SUM(correct), 0) FROM quiz_attempts"
+            ).fetchone()
         return int(row[0]), int(row[1])
 
     def quiz_accuracy_history(
         self, *, connection: sqlite3.Connection | None = None
     ) -> tuple[AccuracyPoint, ...]:
         """Daily accuracy derived from real quiz attempts."""
-        db_connection = connection if connection is not None else self.database.connection
-        rows = db_connection.execute(
-            """
-            SELECT DATE(created_at) AS day, AVG(correct) * 100.0 AS accuracy
-            FROM quiz_attempts
-            GROUP BY DATE(created_at)
-            ORDER BY day ASC
-            """
-        ).fetchall()
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
+        with lease as db_connection:
+            rows = db_connection.execute(
+                """
+                SELECT DATE(created_at) AS day, AVG(correct) * 100.0 AS accuracy
+                FROM quiz_attempts
+                GROUP BY DATE(created_at)
+                ORDER BY day ASC
+                """
+            ).fetchall()
         return tuple(
             AccuracyPoint(date=str(row["day"]), accuracy=round(float(row["accuracy"]), 2))
             for row in rows
@@ -1428,15 +1456,16 @@ class StatisticsRepository:
     ) -> dict[str, int]:
         """Counts of stored blunders, mistakes and inaccuracies."""
         counts = {"blunder": 0, "mistake": 0, "inaccuracy": 0}
-        db_connection = connection if connection is not None else self.database.connection
-        rows = db_connection.execute(
-            """
-            SELECT classification, COUNT(*) AS amount
-            FROM move_analyses
-            WHERE classification IN ('blunder', 'mistake', 'inaccuracy')
-            GROUP BY classification
-            """
-        ).fetchall()
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
+        with lease as db_connection:
+            rows = db_connection.execute(
+                """
+                SELECT classification, COUNT(*) AS amount
+                FROM move_analyses
+                WHERE classification IN ('blunder', 'mistake', 'inaccuracy')
+                GROUP BY classification
+                """
+            ).fetchall()
         for row in rows:
             key = str(row["classification"])
             if key in counts:
@@ -1452,14 +1481,15 @@ class StatisticsRepository:
         derived from a few hundred rows even when the corpus holds millions of
         individual analysed moves.
         """
-        db_connection = connection if connection is not None else self.database.connection
-        rows = db_connection.execute(
-            """
-            SELECT DISTINCT DATE(created_at, 'localtime') AS day
-            FROM move_analyses
-            WHERE created_at IS NOT NULL
-            """
-        ).fetchall()
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
+        with lease as db_connection:
+            rows = db_connection.execute(
+                """
+                SELECT DISTINCT DATE(created_at, 'localtime') AS day
+                FROM move_analyses
+                WHERE created_at IS NOT NULL
+                """
+            ).fetchall()
         days: set[date] = set()
         for row in rows:
             value = row["day"]
@@ -1491,70 +1521,73 @@ class StatisticsRepository:
         The newest rating and the sample size are both resolved inside SQLite so
         the player's entire imported history is never loaded into Python.
         """
-        db_connection = connection if connection is not None else self.database.connection
-        names = sorted(
-            SettingsRepository(self.database).main_account_names_lower(
-                connection=db_connection
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
+        with lease as db_connection:
+            names = sorted(
+                SettingsRepository(self.database).main_account_names_lower(
+                    connection=db_connection
+                )
             )
-        )
-        if not names:
-            return None
-        params = {f"name{index}": name for index, name in enumerate(names)}
-        name_list = ", ".join(f":name{index}" for index in range(len(names)))
-        elo = (
-            f"CASE WHEN LOWER(COALESCE(white, '')) IN ({name_list}) "
-            "THEN white_elo ELSE black_elo END"
-        )
-        numeric = (
-            f"LTRIM(TRIM({elo}), '+-') <> '' "
-            f"AND LTRIM(TRIM({elo}), '+-') NOT GLOB '*[^0-9]*'"
-        )
-        match = (
-            f"(LOWER(COALESCE(white, '')) IN ({name_list}) "
-            f"OR LOWER(COALESCE(black, '')) IN ({name_list}))"
-        )
-        sample_row = db_connection.execute(
-            f"SELECT COUNT(*) AS sample FROM imported_games "
-            f"WHERE {match} AND {elo} IS NOT NULL AND {numeric}",
-            params,
-        ).fetchone()
-        sample = int(sample_row["sample"]) if sample_row is not None else 0
-        if sample == 0:
-            return None
-        latest = db_connection.execute(
-            f"""
-            SELECT CAST(TRIM({elo}) AS INTEGER) AS rating, source_kind
-            FROM imported_games
-            WHERE {match} AND {elo} IS NOT NULL AND {numeric}
-            ORDER BY COALESCE(played_at, 0) DESC, id DESC
-            LIMIT 1
-            """,
-            params,
-        ).fetchone()
-        if latest is None:
-            return None
-        return PlayerRating(
-            rating=int(latest["rating"]),
-            source=_rating_source(str(latest["source_kind"] or "")),
-            sample=sample,
-        )
+            if not names:
+                return None
+            params = {f"name{index}": name for index, name in enumerate(names)}
+            name_list = ", ".join(f":name{index}" for index in range(len(names)))
+            elo = (
+                f"CASE WHEN LOWER(COALESCE(white, '')) IN ({name_list}) "
+                "THEN white_elo ELSE black_elo END"
+            )
+            numeric = (
+                f"LTRIM(TRIM({elo}), '+-') <> '' "
+                f"AND LTRIM(TRIM({elo}), '+-') NOT GLOB '*[^0-9]*'"
+            )
+            match = (
+                f"(LOWER(COALESCE(white, '')) IN ({name_list}) "
+                f"OR LOWER(COALESCE(black, '')) IN ({name_list}))"
+            )
+            sample_row = db_connection.execute(
+                f"SELECT COUNT(*) AS sample FROM imported_games "
+                f"WHERE {match} AND {elo} IS NOT NULL AND {numeric}",
+                params,
+            ).fetchone()
+            sample = int(sample_row["sample"]) if sample_row is not None else 0
+            if sample == 0:
+                return None
+            latest = db_connection.execute(
+                f"""
+                SELECT CAST(TRIM({elo}) AS INTEGER) AS rating, source_kind
+                FROM imported_games
+                WHERE {match} AND {elo} IS NOT NULL AND {numeric}
+                ORDER BY COALESCE(played_at, 0) DESC, id DESC
+                LIMIT 1
+                """,
+                params,
+            ).fetchone()
+            if latest is None:
+                return None
+            return PlayerRating(
+                rating=int(latest["rating"]),
+                source=_rating_source(str(latest["source_kind"] or "")),
+                sample=sample,
+            )
 
     def total_imported_games(self) -> int:
         """Number of stored imported games (the statistics' source of record)."""
-        row = self.database.connection.execute(
-            "SELECT COUNT(*) FROM imported_games"
-        ).fetchone()
+        with self.database.shared_read() as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) FROM imported_games"
+            ).fetchone()
         return int(row[0])
 
     def variant_options(self) -> tuple[str, ...]:
         """Distinct variants present in the stored imported games."""
-        rows = self.database.connection.execute(
-            """
-            SELECT DISTINCT variant FROM imported_games
-            WHERE variant IS NOT NULL AND variant != ''
-            ORDER BY LOWER(variant) ASC
-            """
-        ).fetchall()
+        with self.database.shared_read() as connection:
+            rows = connection.execute(
+                """
+                SELECT DISTINCT variant FROM imported_games
+                WHERE variant IS NOT NULL AND variant != ''
+                ORDER BY LOWER(variant) ASC
+                """
+            ).fetchall()
         return tuple(str(row["variant"]) for row in rows)
 
     def game_performance(
@@ -1617,20 +1650,21 @@ class StatisticsRepository:
                 " THEN 'loss' ELSE 'win' END"
                 " ELSE 'draw' END"
             )
-            rows = self.database.connection.execute(
-                f"""
-                SELECT COALESCE(source_kind, '') AS source_kind,
-                       {is_white} AS is_white,
-                       {_PERIOD_SQL} AS period,
-                       {outcome} AS outcome,
-                       COUNT(*) AS amount
-                FROM imported_games
-                WHERE result IN ('1-0', '0-1', '1/2-1/2'){variant_where}
-                  AND {match}
-                GROUP BY source_kind, is_white, period, outcome
-                """,
-                params,
-            ).fetchall()
+            with self.database.shared_read() as connection:
+                rows = connection.execute(
+                    f"""
+                    SELECT COALESCE(source_kind, '') AS source_kind,
+                           {is_white} AS is_white,
+                           {_PERIOD_SQL} AS period,
+                           {outcome} AS outcome,
+                           COUNT(*) AS amount
+                    FROM imported_games
+                    WHERE result IN ('1-0', '0-1', '1/2-1/2'){variant_where}
+                      AND {match}
+                    GROUP BY source_kind, is_white, period, outcome
+                    """,
+                    params,
+                ).fetchall()
             for row in rows:
                 amount = int(row["amount"])
                 index = 1 if row["outcome"] == "win" else 2 if row["outcome"] == "loss" else 3
@@ -1651,25 +1685,26 @@ class StatisticsRepository:
                 " THEN CASE WHEN COALESCE(black, '') = '' THEN 'Unknown' ELSE black END"
                 " ELSE CASE WHEN COALESCE(white, '') = '' THEN 'Unknown' ELSE white END END"
             )
-            opponent_rows = self.database.connection.execute(
-                f"""
-                SELECT opponent,
-                       SUM(CASE WHEN outcome = 'win' THEN 1 ELSE 0 END) AS wins,
-                       SUM(CASE WHEN outcome = 'loss' THEN 1 ELSE 0 END) AS losses,
-                       SUM(CASE WHEN outcome = 'draw' THEN 1 ELSE 0 END) AS draws,
-                       COUNT(*) AS amount
-                FROM (
-                    SELECT {opponent_column} AS opponent, {outcome} AS outcome
-                    FROM imported_games
-                    WHERE result IN ('1-0', '0-1', '1/2-1/2'){variant_where}
-                      AND {match}
-                )
-                GROUP BY opponent
-                ORDER BY amount DESC, LOWER(opponent) ASC
-                LIMIT :opponent_limit
-                """,
-                {**params, "opponent_limit": max(0, opponent_limit)},
-            ).fetchall()
+            with self.database.shared_read() as connection:
+                opponent_rows = connection.execute(
+                    f"""
+                    SELECT opponent,
+                           SUM(CASE WHEN outcome = 'win' THEN 1 ELSE 0 END) AS wins,
+                           SUM(CASE WHEN outcome = 'loss' THEN 1 ELSE 0 END) AS losses,
+                           SUM(CASE WHEN outcome = 'draw' THEN 1 ELSE 0 END) AS draws,
+                           COUNT(*) AS amount
+                    FROM (
+                        SELECT {opponent_column} AS opponent, {outcome} AS outcome
+                        FROM imported_games
+                        WHERE result IN ('1-0', '0-1', '1/2-1/2'){variant_where}
+                          AND {match}
+                    )
+                    GROUP BY opponent
+                    ORDER BY amount DESC, LOWER(opponent) ASC
+                    LIMIT :opponent_limit
+                    """,
+                    {**params, "opponent_limit": max(0, opponent_limit)},
+                ).fetchall()
             opponent_entries = tuple(
                 BreakdownEntry(
                     label=str(row["opponent"]),
@@ -1694,15 +1729,16 @@ class StatisticsRepository:
             # Without a player account we cannot attribute wins/losses, so the
             # platform breakdown only reports how many stored games each source
             # contributed rather than inventing results.
-            rows = self.database.connection.execute(
-                f"""
-                SELECT COALESCE(source_kind, '') AS source_kind, COUNT(*) AS amount
-                FROM imported_games
-                WHERE 1 = 1{variant_where}
-                GROUP BY source_kind
-                """,
-                params,
-            ).fetchall()
+            with self.database.shared_read() as connection:
+                rows = connection.execute(
+                    f"""
+                    SELECT COALESCE(source_kind, '') AS source_kind, COUNT(*) AS amount
+                    FROM imported_games
+                    WHERE 1 = 1{variant_where}
+                    GROUP BY source_kind
+                    """,
+                    params,
+                ).fetchall()
             for row in rows:
                 label = _platform_label(str(row["source_kind"] or ""))
                 platform_totals[label] = platform_totals.get(label, 0) + int(row["amount"])
@@ -1846,34 +1882,39 @@ class QuizRepository:
             return int(cursor.lastrowid)
 
     def get(self, quiz_id: int) -> QuizRecord | None:
-        row = self.database.connection.execute("SELECT * FROM quizzes WHERE id = ?", (quiz_id,)).fetchone()
+        with self.database.shared_read() as connection:
+            row = connection.execute("SELECT * FROM quizzes WHERE id = ?", (quiz_id,)).fetchone()
         return QuizRecord(**dict(row)) if row is not None else None
 
     def source_exists(self, source_move_id: int) -> bool:
-        row = self.database.connection.execute(
-            "SELECT 1 FROM quizzes WHERE source_move_id = ? LIMIT 1", (source_move_id,)
-        ).fetchone()
+        with self.database.shared_read() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM quizzes WHERE source_move_id = ? LIMIT 1", (source_move_id,)
+            ).fetchone()
         return row is not None
 
     def position_source_exists(self, source_position_id: int) -> bool:
-        row = self.database.connection.execute(
-            "SELECT 1 FROM quizzes WHERE source_position_id = ? LIMIT 1",
-            (source_position_id,),
-        ).fetchone()
+        with self.database.shared_read() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM quizzes WHERE source_position_id = ? LIMIT 1",
+                (source_position_id,),
+            ).fetchone()
         return row is not None
 
     def puzzle_exists(self, puzzle_key: str) -> bool:
         """True when any quiz (completed or not) already represents this puzzle."""
-        row = self.database.connection.execute(
-            "SELECT 1 FROM quizzes WHERE puzzle_key = ? LIMIT 1", (puzzle_key,)
-        ).fetchone()
+        with self.database.shared_read() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM quizzes WHERE puzzle_key = ? LIMIT 1", (puzzle_key,)
+            ).fetchone()
         return row is not None
 
     def is_puzzle_completed(self, puzzle_key: str) -> bool:
-        row = self.database.connection.execute(
-            "SELECT 1 FROM quizzes WHERE puzzle_key = ? AND completed_at IS NOT NULL LIMIT 1",
-            (puzzle_key,),
-        ).fetchone()
+        with self.database.shared_read() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM quizzes WHERE puzzle_key = ? AND completed_at IS NOT NULL LIMIT 1",
+                (puzzle_key,),
+            ).fetchone()
         return row is not None
 
     def mark_completed(self, quiz_id: int) -> None:
@@ -1904,15 +1945,16 @@ class QuizRepository:
 
     def completed_quizzes(self, limit: int = 200) -> list[QuizRecord]:
         """Completed puzzles, newest first, for a review-only view."""
-        rows = self.database.connection.execute(
-            """
-            SELECT * FROM quizzes
-            WHERE completed_at IS NOT NULL
-            ORDER BY completed_at DESC, id DESC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
+        with self.database.shared_read() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM quizzes
+                WHERE completed_at IS NOT NULL
+                ORDER BY completed_at DESC, id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
         return [QuizRecord(**dict(row)) for row in rows]
 
     def pending_quizzes(
@@ -1966,7 +2008,8 @@ class QuizRepository:
             query += " AND m.id IS NOT NULL AND m.is_main_player = 0"
         query += " ORDER BY q.id DESC LIMIT ?"
         params.append(limit)
-        rows = self.database.connection.execute(query, params).fetchall()
+        with self.database.shared_read() as connection:
+            rows = connection.execute(query, params).fetchall()
         return [QuizRecord(**dict(row)) for row in rows]
 
     def record_attempt(
@@ -2002,9 +2045,10 @@ class QuizRepository:
             )
 
     def history(self, limit: int = 100) -> list[QuizAttemptRecord]:
-        rows = self.database.connection.execute(
-            "SELECT * FROM quiz_attempts ORDER BY id DESC LIMIT ?", (limit,)
-        ).fetchall()
+        with self.database.shared_read() as connection:
+            rows = connection.execute(
+                "SELECT * FROM quiz_attempts ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
         return [
             QuizAttemptRecord(
                 id=row["id"],
@@ -2021,21 +2065,22 @@ class QuizRepository:
         ]
 
     def recurring_quiz_mistakes(self, min_attempts: int = 1) -> list[CategoryAttemptStats]:
-        rows = self.database.connection.execute(
-            """
-            SELECT COALESCE(q.mistake_category, m.mistake_category, 'uncategorized') AS category,
-                   COUNT(*) AS attempts,
-                   SUM(CASE WHEN a.correct = 0 THEN 1 ELSE 0 END) AS mistakes,
-                   SUM(CASE WHEN a.correct = 1 THEN 1 ELSE 0 END) AS correct
-            FROM quiz_attempts a
-            JOIN quizzes q ON q.id = a.quiz_id
-            LEFT JOIN move_analyses m ON m.id = q.source_move_id
-            GROUP BY COALESCE(q.mistake_category, m.mistake_category, 'uncategorized')
-            HAVING COUNT(*) >= ?
-            ORDER BY mistakes DESC, attempts DESC, category ASC
-            """,
-            (min_attempts,),
-        ).fetchall()
+        with self.database.shared_read() as connection:
+            rows = connection.execute(
+                """
+                SELECT COALESCE(q.mistake_category, m.mistake_category, 'uncategorized') AS category,
+                       COUNT(*) AS attempts,
+                       SUM(CASE WHEN a.correct = 0 THEN 1 ELSE 0 END) AS mistakes,
+                       SUM(CASE WHEN a.correct = 1 THEN 1 ELSE 0 END) AS correct
+                FROM quiz_attempts a
+                JOIN quizzes q ON q.id = a.quiz_id
+                LEFT JOIN move_analyses m ON m.id = q.source_move_id
+                GROUP BY COALESCE(q.mistake_category, m.mistake_category, 'uncategorized')
+                HAVING COUNT(*) >= ?
+                ORDER BY mistakes DESC, attempts DESC, category ASC
+                """,
+                (min_attempts,),
+            ).fetchall()
         results: list[CategoryAttemptStats] = []
         for row in rows:
             attempts = int(row["attempts"])
@@ -2076,10 +2121,11 @@ class SettingsRepository:
         *,
         connection: sqlite3.Connection | None = None,
     ) -> object:
-        db_connection = connection if connection is not None else self.database.connection
-        row = db_connection.execute(
-            "SELECT value FROM settings WHERE key = ?", (key,)
-        ).fetchone()
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
+        with lease as db_connection:
+            row = db_connection.execute(
+                "SELECT value FROM settings WHERE key = ?", (key,)
+            ).fetchone()
         return json.loads(row["value"]) if row is not None else default
 
     def get_int(self, key: str, default: int = 0) -> int:
@@ -2124,7 +2170,8 @@ class ExplanationCache:
             )
 
     def get(self, cache_key: str) -> str | None:
-        row = self.database.connection.execute(
-            "SELECT response FROM explanation_cache WHERE cache_key = ?", (cache_key,)
-        ).fetchone()
+        with self.database.shared_read() as connection:
+            row = connection.execute(
+                "SELECT response FROM explanation_cache WHERE cache_key = ?", (cache_key,)
+            ).fetchone()
         return row["response"] if row is not None else None

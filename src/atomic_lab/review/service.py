@@ -99,16 +99,17 @@ class GameReviewService:
         )
 
     def _find_existing_game(self, white: str, black: str, pgn: str) -> int | None:
-        row = self.database.connection.execute(
-            """
-            SELECT g.id FROM games g
-            WHERE g.white = ? AND g.black = ? AND g.pgn = ?
-              AND EXISTS (SELECT 1 FROM move_analyses m WHERE m.game_id = g.id)
-            ORDER BY g.id DESC
-            LIMIT 1
-            """,
-            (white, black, pgn),
-        ).fetchone()
+        with self.database.shared_read() as connection:
+            row = connection.execute(
+                """
+                SELECT g.id FROM games g
+                WHERE g.white = ? AND g.black = ? AND g.pgn = ?
+                  AND EXISTS (SELECT 1 FROM move_analyses m WHERE m.game_id = g.id)
+                ORDER BY g.id DESC
+                LIMIT 1
+                """,
+                (white, black, pgn),
+            ).fetchone()
         return int(row["id"]) if row is not None else None
 
     def review_session(

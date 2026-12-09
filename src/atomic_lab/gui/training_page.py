@@ -135,6 +135,7 @@ class TrainingPage(QWidget):
         self.cancel_event = threading.Event()
         self._worker: _TrainingWorker | None = None
         self._generating = False
+        self._shutting_down = False
         self._request: AnalysisRequest | None = None
         self._request_callback: Callable[[PositionAnalysis], None] | None = None
         self._request_fen = ""
@@ -363,6 +364,9 @@ class TrainingPage(QWidget):
             self.username_edit.setText(username)
 
     def _generate(self) -> None:
+        # Phase 10K.2: central shutdown gate.
+        if self._shutting_down:
+            return
         mode = self.mode.currentText()
         if mode == "lichess":
             self._generate_lichess()
@@ -425,6 +429,9 @@ class TrainingPage(QWidget):
         self.board.set_interactive(True)
 
     def _analyze_player_games_async(self, username: str, *, color: str | None, count: int) -> None:
+        # Phase 10K.2: central shutdown gate.
+        if self._shutting_down:
+            return
         if self._generating or self.engine_path is None:
             return
         settings = self._engine_settings()
@@ -481,6 +488,9 @@ class TrainingPage(QWidget):
             f"{status} • analyzed {result.games_analyzed} games • "
             f"found {result.mistakes_found} mistakes • {len(result.quizzes)} quizzes ready"
         )
+        # Phase 10K.2: suppress follow-up work when shutdown has started.
+        if self._shutting_down:
+            return
         if self.queue:
             self._show_next()
         else:
@@ -488,6 +498,9 @@ class TrainingPage(QWidget):
             self.board.set_interactive(True)
 
     def _generate_lichess(self) -> None:
+        # Phase 10K.2: central shutdown gate.
+        if self._shutting_down:
+            return
         if self._generating:
             return
         if self.engine_path is None:
@@ -542,6 +555,9 @@ class TrainingPage(QWidget):
         self.queue = result.quizzes
         status = "Cancelled" if result.cancelled else "Complete"
         self.corpus_status.setText(f"{status} • created {len(result.quizzes)} Lichess quizzes")
+        # Phase 10K.2: suppress follow-up work when shutdown has started.
+        if self._shutting_down:
+            return
         if self.queue:
             self._show_next()
         else:
@@ -559,6 +575,9 @@ class TrainingPage(QWidget):
         self.cancel_button.setEnabled(False)
         self.progress_bar.hide()
         self.corpus_status.setText(f"Failed • {message}")
+        # Phase 10K.2: suppress dialogs when shutdown has started.
+        if self._shutting_down:
+            return
         QMessageBox.warning(self, "Training generation failed", message)
 
     def is_generating(self) -> bool:
@@ -566,6 +585,11 @@ class TrainingPage(QWidget):
 
     def cancel(self) -> None:
         self._cancel()
+
+    def notify_shutdown(self) -> None:
+        """Phase 10K.2: set the shutdown gate so no new workers can be launched."""
+        self._shutting_down = True
+        self.cancel_event.set()
 
     def _cancel(self) -> None:
         self.cancel_event.set()
@@ -1548,15 +1572,16 @@ class TrainingPage(QWidget):
                 if game is not None and game.pgn.strip():
                     return (game.pgn, move.ply)
         if quiz.source_position_id is not None:
-            row = self.database.connection.execute(
-                """
-                SELECT g.analyzed_game_id, g.pgn AS imported_pgn, p.ply
-                FROM imported_positions p
-                JOIN imported_games g ON g.id = p.game_id
-                WHERE p.id = ?
-                """,
-                (quiz.source_position_id,),
-            ).fetchone()
+            with self.database.shared_read() as connection:
+                row = connection.execute(
+                    """
+                    SELECT g.analyzed_game_id, g.pgn AS imported_pgn, p.ply
+                    FROM imported_positions p
+                    JOIN imported_games g ON g.id = p.game_id
+                    WHERE p.id = ?
+                    """,
+                    (quiz.source_position_id,),
+                ).fetchone()
             if row is not None:
                 pgn_text: str | None = None
                 if row["analyzed_game_id"] is not None:
@@ -1586,15 +1611,16 @@ class TrainingPage(QWidget):
             if move is not None:
                 return (move.game_id, move.ply)
         if quiz.source_position_id is not None:
-            row = self.database.connection.execute(
-                """
-                SELECT g.analyzed_game_id, p.ply
-                FROM imported_positions p
-                JOIN imported_games g ON g.id = p.game_id
-                WHERE p.id = ?
-                """,
-                (quiz.source_position_id,),
-            ).fetchone()
+            with self.database.shared_read() as connection:
+                row = connection.execute(
+                    """
+                    SELECT g.analyzed_game_id, p.ply
+                    FROM imported_positions p
+                    JOIN imported_games g ON g.id = p.game_id
+                    WHERE p.id = ?
+                    """,
+                    (quiz.source_position_id,),
+                ).fetchone()
             if row is not None and row["analyzed_game_id"] is not None:
                 return (int(row["analyzed_game_id"]), int(row["ply"]))
         return None

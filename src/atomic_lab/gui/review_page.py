@@ -148,6 +148,8 @@ class ReviewPage(QWidget):
         self.cancel_event = threading.Event()
         self._worker = None
         self._saved_games_loaded = False
+        # Phase 10K.2: central shutdown gate.
+        self._shutting_down = False
         self.coach = self._make_coach()
         self._build_ui()
         if not defer_initial_load:
@@ -512,14 +514,15 @@ class ReviewPage(QWidget):
                     continue
                 if value and not merged.get(key):
                     merged[key] = value
-        existing_match = self.database.connection.execute(
-            "SELECT id FROM games WHERE white = ? AND black = ? AND pgn = ? ORDER BY id DESC LIMIT 1",
-            (
-                merged.get("White", "White"),
-                merged.get("Black", "Black"),
-                pgn_text,
-            ),
-        ).fetchone()
+        with self.database.shared_read() as connection:
+            existing_match = connection.execute(
+                "SELECT id FROM games WHERE white = ? AND black = ? AND pgn = ? ORDER BY id DESC LIMIT 1",
+                (
+                    merged.get("White", "White"),
+                    merged.get("Black", "Black"),
+                    pgn_text,
+                ),
+            ).fetchone()
         if existing_match is not None:
             existing_game = self.games.get(int(existing_match["id"]))
             if existing_game is not None:
@@ -618,6 +621,9 @@ class ReviewPage(QWidget):
             )
 
     def _analyse(self) -> None:
+        # Phase 10K.2: central shutdown gate — reject new work when shutdown has started.
+        if self._shutting_down:
+            return
         if self.engine_path is None:
             QMessageBox.warning(self, "Engine unavailable", "Fairy-Stockfish is not installed.")
             return
@@ -688,8 +694,15 @@ class ReviewPage(QWidget):
             self.progress_dialog.close()
 
     def _review_done(self, result: ReviewResult) -> None:
+        # Mandatory lifecycle cleanup (worker reference, progress dialog, button
+        # state) always runs -- it must not be skipped during shutdown.
+        self._worker = None
         self._close_progress_dialog()
         self.analyse_button.setEnabled(True)
+        # Phase 10K.4: on shutdown suppress the timeline/saved-games refresh and
+        # the follow-up signal instead of populating a window that is closing.
+        if self._shutting_down:
+            return
         self.review_result = result
         self._current_game_id = result.game_id
         if self._imported_game_id is not None:
@@ -806,8 +819,13 @@ class ReviewPage(QWidget):
             self._go_to_ply(0)
 
     def _review_failed(self, message: str) -> None:
+        # Mandatory lifecycle cleanup first, even during shutdown.
+        self._worker = None
         self._close_progress_dialog()
         self.analyse_button.setEnabled(True)
+        # Phase 10K.4: never raise an error dialog while the application exits.
+        if self._shutting_down:
+            return
         if "cancelled" not in message.lower():
             QMessageBox.warning(self, "Review failed", message)
 
@@ -970,6 +988,9 @@ class ReviewPage(QWidget):
             self.board.set_threat_arrows([])
 
     def _request_review_threat(self, fen: str, board: chess.variant.AtomicBoard) -> None:
+        # Phase 10K.2: central shutdown gate — reject new work when shutdown has started.
+        if self._shutting_down:
+            return
         if self.engine_path is None or self._threat_pending_fen == fen:
             return
         threat_fen = self._threat_fen_for(board)
@@ -988,8 +1009,26 @@ class ReviewPage(QWidget):
             with UCIEngine(engine_path) as engine:
                 return engine.analyse(threat_fen, settings, cancel_event)
 
+        worker = None
+
+        def _release_threat_worker() -> None:
+            """Release the worker reference once its search has finished.
+
+            Phase 10K.4: ``is_running()`` must stop reporting a finished search,
+            otherwise the application's drain loop could never complete.  The
+            identity check guarantees a stale callback cannot clear a newer
+            worker that has already replaced it.
+            """
+            nonlocal worker
+            if worker is not None and self._threat_worker is worker:
+                self._threat_worker = None
+
         def done(analysis) -> None:
+            # Phase 10K.2/10K.4: the mandatory cleanup (clearing the pending
+            # marker and releasing the worker) always runs; only the board's UI
+            # update is suppressed once shutdown has started.
             self._threat_pending_fen = ""
+            _release_threat_worker()
             alphas = (210, 145, 95, 65, 45)
             widths = (5.5, 4.6, 4.0, 3.4, 3.0)
             threat_arrows: list[ArrowSpec] = []
@@ -1005,13 +1044,19 @@ class ReviewPage(QWidget):
                     )
                 )
             self._threat_cache[fen] = threat_arrows
-            if self.board.board.fen() == fen and self.show_threat.isChecked():
+            if (
+                not self._shutting_down
+                and self.board.board.fen() == fen
+                and self.show_threat.isChecked()
+            ):
                 self.board.set_threat_arrows(threat_arrows)
 
         def failed(_message: str) -> None:
             self._threat_pending_fen = ""
+            _release_threat_worker()
 
-        self._threat_worker = run_async(run, done, failed, context=self)
+        worker = run_async(run, done, failed, context=self)
+        self._threat_worker = worker
 
     def _on_arrow_options_changed(self, _checked: bool = False) -> None:
         if self._variation_is_active():
@@ -1307,6 +1352,16 @@ class ReviewPage(QWidget):
             Path(path).write_text(export_session(self.session), encoding="utf-8")
         except OSError as exc:
             QMessageBox.warning(self, "Export failed", str(exc))
+
+    def notify_shutdown(self) -> None:
+        """Phase 10K.2: set the shutdown gate so no new workers can be launched."""
+        self._shutting_down = True
+        self.cancel_event.set()
+        self._threat_cancel.set()
+
+    def is_running(self) -> bool:
+        """Return True if a worker is still running."""
+        return self._worker is not None or self._threat_worker is not None
 
     def close(self) -> bool:
         self.cancel_event.set()

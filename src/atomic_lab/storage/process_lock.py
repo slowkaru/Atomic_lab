@@ -59,6 +59,7 @@ __all__ = [
     "ProcessLockError",
     "ProcessLockTimeout",
     "ProcessLockOwnershipError",
+    "ProcessLockReleaseError",
     "AcquireResult",
     "canonical_database_path",
     "mutex_name_for",
@@ -96,6 +97,33 @@ class ProcessLockOwnershipError(ProcessLockError):
     """Raised when a thread releases (or checks) a lock it does not own."""
 
 
+class ProcessLockReleaseError(ProcessLockError):
+    """Raised when the cross-process mutex could not be released.
+
+    Deliberately distinct from a failure *inside* the protected operation, and
+    from a failure to *acquire*. ``operation_completed`` records whether the lock
+    context's body ran to completion (``True``) or raised (``False``).
+
+    ``transaction_committed`` is **not** set by the generic lock context: a lock
+    context can only report that its *body* finished, never that a database
+    transaction committed. Only the database transaction layer, after a
+    successful ``COMMIT``, sets it (``True``). A caller must never blindly retry
+    an operation whose ``transaction_committed`` is ``True`` - the write is
+    already durable.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        operation_completed: bool,
+        transaction_committed: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.operation_completed = operation_completed
+        self.transaction_committed = transaction_committed
+
+
 @dataclass(frozen=True)
 class AcquireResult:
     """Outcome of an acquisition attempt.
@@ -107,6 +135,24 @@ class AcquireResult:
 
     acquired: bool
     abandoned: bool = False
+
+
+def _attach_release_failure(primary: BaseException, release_error: BaseException) -> None:
+    """Record a mutex-release failure as *secondary* diagnostics on ``primary``.
+
+    Used when the lock body already raised: the body's exception is the primary
+    failure and must never be replaced, but the release failure is real and must
+    never be silently swallowed. ``add_note`` exists from Python 3.11; the guard
+    keeps this harmless on older interpreters.
+    """
+    note = (
+        "additionally, releasing the cross-process database mutex failed with "
+        f"{type(release_error).__name__}: {release_error}; OS mutex ownership may "
+        "be inconsistent and the mutex may still be held"
+    )
+    add_note = getattr(primary, "add_note", None)
+    if add_note is not None:
+        add_note(note)
 
 
 # --------------------------------------------------------------------------- #
@@ -483,6 +529,16 @@ class DatabaseProcessLock:
         Raises :class:`ProcessLockTimeout` when a bounded ``timeout`` expires,
         so an interactive caller can surface a busy/retry response instead of
         silently dropping the operation.
+
+        Exception semantics on a *release* failure (Phase 10K.1 / ALPHA-10K-03):
+        a mutex-release failure must never replace the body's own exception and
+        must never be silently swallowed. If the body raised, that exception stays
+        primary and the release failure is attached to it as secondary
+        diagnostics. If the body completed, a :class:`ProcessLockReleaseError` is
+        raised with ``operation_completed=True`` and ``transaction_committed``
+        left ``False`` - a lock context may report that its *body* finished, but
+        only the transaction layer may claim a COMMIT. Nothing is ever retried
+        here.
         """
         result = self.acquire(timeout)
         if not result.acquired:
@@ -490,10 +546,49 @@ class DatabaseProcessLock:
                 f"timed out after {timeout}s acquiring the database lock for "
                 f"{self._path!r}; another Atomic Lab process is writing"
             )
+        body_error: Optional[BaseException] = None
         try:
             yield result
+        except BaseException as exc:
+            body_error = exc
+            raise
         finally:
+            self._release_on_exit(body_error)
+
+    def _release_on_exit(self, body_error: Optional[BaseException]) -> None:
+        """Release the mutex, preserving any active body exception as primary.
+
+        Shared by :meth:`hold` and :meth:`__exit__`. A bare ``release()`` in a
+        ``finally`` could otherwise replace the operation's real failure (or make
+        a completed operation look failed) - the ALPHA-10K-03 defect.
+        """
+        try:
             self.release()
+        except BaseException as release_error:  # noqa: BLE001 - re-raised or attached
+            if body_error is not None:
+                # The body already failed: keep its exception primary and record
+                # the release failure as secondary diagnostics.
+                _attach_release_failure(body_error, release_error)
+                return
+            # Body completed but the kernel release failed. Decrement depth from
+            # Python's perspective so nested ownership accounting stays balanced
+            # (the inner level is given up even though the kernel release did not
+            # happen). The kernel/Python mismatch is reported via
+            # ProcessLockReleaseError; callers must not trust the lock after this.
+            with self._guard:
+                if self._depth > 0:
+                    self._depth -= 1
+                    if self._depth == 0:
+                        self._owner = None
+            raise ProcessLockReleaseError(
+                f"the database operation completed but releasing the "
+                f"cross-process mutex for {self._path!r} failed "
+                f"({type(release_error).__name__}: {release_error}); the operation "
+                "must not be blindly retried - verify the database state and "
+                "recover ownership before proceeding",
+                operation_completed=True,
+                transaction_committed=False,
+            ) from release_error
 
     def __enter__(self) -> AcquireResult:
         result = self.acquire(None)
@@ -502,7 +597,10 @@ class DatabaseProcessLock:
         return result
 
     def __exit__(self, exc_type, exc, traceback) -> bool:
-        self.release()
+        # ``exc`` is the body's exception (None when the body completed). Preserve
+        # it as primary and never replace it with a release failure
+        # (ALPHA-10K-03).
+        self._release_on_exit(exc)
         return False
 
     # -- lifecycle --------------------------------------------------------- #

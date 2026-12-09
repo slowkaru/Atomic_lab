@@ -152,6 +152,7 @@ class ImportPage(QWidget):
         self.cancel_event = threading.Event()
         self._worker: QRunnable | None = None
         self._running = False
+        self._shutting_down = False
         self._loaded = False
         self._last_lichess_username: str | None = None
         self._pending_import_params: tuple[str, str, datetime, datetime, int | None] | None = None
@@ -808,6 +809,10 @@ class ImportPage(QWidget):
         return box.exec() == QMessageBox.StandardButton.Yes
 
     def _start_api(self) -> None:
+        # Phase 10K.4: central shutdown gate — never start a new probe once
+        # shutdown begins.
+        if self._shutting_down:
+            return
         if self._running:
             return
         username = self.username_edit.text().strip()
@@ -836,10 +841,14 @@ class ImportPage(QWidget):
 
     @Slot(object)
     def _on_probe_done(self, estimate: ImportEstimate) -> None:
+        # Mandatory cleanup first, even during shutdown.
         self._worker = None
         self._set_running(False)
         params = self._pending_import_params
         self._pending_import_params = None
+        # Phase 10K.4: no confirmation dialog and no import launch after shutdown.
+        if self._shutting_down:
+            return
         if params is None:
             return
         source, username, since, until, max_games = params
@@ -850,10 +859,14 @@ class ImportPage(QWidget):
 
     @Slot(str)
     def _on_probe_failed(self, message: str) -> None:
+        # Mandatory cleanup first, even during shutdown.
         self._worker = None
         self._set_running(False)
         params = self._pending_import_params
         self._pending_import_params = None
+        # Phase 10K.4: no "attempt anyway?" dialog and no import launch after shutdown.
+        if self._shutting_down:
+            return
         if params is None:
             return
         source, username, since, until, max_games = params
@@ -907,6 +920,9 @@ class ImportPage(QWidget):
         self._launch(run)
 
     def _launch(self, function: Callable[[Callable[[ImportJobRecord], None]], ImportJobRecord]) -> None:
+        # Phase 10K.2: central shutdown gate — never start a new worker once shutdown begins.
+        if self._shutting_down:
+            return
         worker = _ImportWorker(function)
         worker.signals.progress.connect(self._progress)
         worker.signals.result.connect(self._done)
@@ -941,6 +957,9 @@ class ImportPage(QWidget):
         )
         if job.error:
             self.status_label.setText(f"{self.status_label.text()} • {job.error}")
+        # Phase 10K.2: suppress follow-up work when shutdown has started.
+        if self._shutting_down:
+            return
         if job.source_kind in {"lichess_api", "chesscom_api"} and job.status == "completed" and self._last_lichess_username:
             self.quiz_button.setEnabled(True)
             if not self.player_filter_edit.text().strip():
@@ -953,6 +972,9 @@ class ImportPage(QWidget):
         self._worker = None
         self._set_running(False)
         self.status_label.setText(f"Failed • {message}")
+        # Phase 10K.2: suppress follow-up work when shutdown has started.
+        if self._shutting_down:
+            return
         self._refresh()
         self.import_completed.emit()
         QMessageBox.warning(self, "Import failed", message)
@@ -968,7 +990,15 @@ class ImportPage(QWidget):
         self.cancel_button.setEnabled(False)
         self.status_label.setText("Cancelling import…")
 
+    def notify_shutdown(self) -> None:
+        """Phase 10K.2: set the shutdown gate so no new workers can be launched."""
+        self._shutting_down = True
+        self.cancel_event.set()
+
     def _create_quizzes_for_user(self) -> None:
+        # Phase 10K.2: reject new work when shutdown has started.
+        if self._shutting_down:
+            return
         if self._running:
             return
         username = self.username_edit.text().strip() or self._last_lichess_username
@@ -1008,6 +1038,10 @@ class ImportPage(QWidget):
         worker.signals.result.connect(self._quiz_analysis_done)
         worker.signals.error.connect(self._quiz_analysis_failed)
         self._worker = worker
+        # Phase 10K.2: check gate once more immediately before starting the worker.
+        if self._shutting_down:
+            self._set_running(False)
+            return
         QThreadPool.globalInstance().start(worker)
 
     @Slot(object)
@@ -1030,6 +1064,9 @@ class ImportPage(QWidget):
             f"{status} • analyzed {result.games_analyzed} games • "
             f"found {result.mistakes_found} mistakes • created {len(result.quizzes)} quizzes for {username}"
         )
+        # Phase 10K.2: suppress follow-up work when shutdown has started.
+        if self._shutting_down:
+            return
         self._refresh()
         if result.quizzes:
             self.quizzes_created.emit(username, len(result.quizzes))
@@ -1052,6 +1089,9 @@ class ImportPage(QWidget):
         self._worker = None
         self._set_running(False)
         self.status_label.setText(f"Quiz analysis failed • {message}")
+        # Phase 10K.2: suppress dialogs when shutdown has started.
+        if self._shutting_down:
+            return
         QMessageBox.warning(self, "Quiz analysis failed", message)
 
     def closeEvent(self, event) -> None:

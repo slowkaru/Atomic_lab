@@ -134,6 +134,8 @@ class AnalysisPage(QWidget):
         # generated from) while the board sits on the position just before it.
         self._highlight_ply: int | None = None
         self._workers = []
+        # Phase 10K.2: central shutdown gate.
+        self._shutting_down = False
         # Per-ply move assessments for the loaded game, reusing the same
         # assessment/classification logic as Game Review (assess_move +
         # categorize_mistake). Empty when no loaded game has been classified.
@@ -900,6 +902,9 @@ class AnalysisPage(QWidget):
         return False
 
     def _maybe_trigger_computer_move(self) -> None:
+        # Phase 10K.4: never schedule a deferred follow-up move during shutdown.
+        if self._shutting_down:
+            return
         if not self._is_computer_turn():
             return
         if self.current_analysis is not None and self.current_analysis.fen == self.session.fen() and self.current_analysis.variations:
@@ -1189,6 +1194,9 @@ class AnalysisPage(QWidget):
 
     def _start_full_game_review(self) -> None:
         """Run Game Review's engine/assessment pipeline for the loaded mainline."""
+        # Phase 10K.2: central shutdown gate — reject new work when shutdown has started.
+        if self._shutting_down:
+            return
         mainline = self._mainline_session
         if not mainline.records:
             self.board_status.setText(
@@ -1623,6 +1631,9 @@ class AnalysisPage(QWidget):
         clear_eval: bool = True,
         settings: EngineSettings | None = None,
     ) -> None:
+        # Phase 10K.4: never submit new engine work once shutdown begins.
+        if self._shutting_down:
+            return
         if clear_eval:
             self.evaluation_bar.set_score(None)
         if self.engine_service is None:
@@ -1746,6 +1757,10 @@ class AnalysisPage(QWidget):
             self._refresh_arrows()
 
     def _current_analysis_done(self, analysis: PositionAnalysis) -> None:
+        # Phase 10K.4: suppress the UI refresh and any follow-up work (hint,
+        # computer move, threat analysis) once shutdown begins.
+        if self._shutting_down:
+            return
         if analysis.fen != self.session.fen():
             return
         self.current_analysis = analysis
@@ -1852,6 +1867,9 @@ class AnalysisPage(QWidget):
         return flipped.fen()
 
     def _submit_threat_analysis(self, for_fen: str) -> None:
+        # Phase 10K.2: reject new threat-analysis work once shutdown has started.
+        if self._shutting_down:
+            return
         if self.engine_service is None or self.session.fen() != for_fen:
             return
         threat_fen = self._threat_fen_for(self.session.board)
@@ -1934,6 +1952,12 @@ class AnalysisPage(QWidget):
             self.board_widget.set_threat_arrows([])
 
     def _move_analysis_done(self, before: PositionAnalysis, after: PositionAnalysis, record) -> None:
+        # Phase 10K.2: central shutdown gate. Once shutdown has started this
+        # completion callback must suppress every UI update and the follow-up
+        # explanation worker, not merely the worker. It owns no mandatory
+        # cleanup, so returning here is safe.
+        if self._shutting_down:
+            return
         assessment = assess_move(before, after, record.move_uci, record.mover)
         category = categorize_mistake(assessment, record.ply)
         self.current_analysis = after
@@ -2015,6 +2039,16 @@ class AnalysisPage(QWidget):
         self.return_button.setEnabled(False)
         self._refresh_board()
         self._refresh_arrows()
+
+    def notify_shutdown(self) -> None:
+        """Phase 10K.2: set the shutdown gate so no new workers can be launched."""
+        self._shutting_down = True
+        self._game_review_cancel_event.set()
+        self._stop_analysis()
+
+    def is_running(self) -> bool:
+        """Return True if a worker is still running."""
+        return self._game_review_running or self._classify_worker is not None or bool(self._workers)
 
     def closeEvent(self, event) -> None:
         self._clear_assessments()

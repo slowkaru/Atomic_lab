@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import threading
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -91,10 +92,11 @@ class ExplorerRepository:
         self._cache_lock = threading.Lock()
 
     def _generation(self, connection=None) -> int:
-        db_connection = connection if connection is not None else self.database.connection
-        row = db_connection.execute(
-            "SELECT generation FROM explorer_index_state WHERE id = 1"
-        ).fetchone()
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
+        with lease as db_connection:
+            row = db_connection.execute(
+                "SELECT generation FROM explorer_index_state WHERE id = 1"
+            ).fetchone()
         return int(row["generation"]) if row else 0
 
     @staticmethod
@@ -260,15 +262,16 @@ class ExplorerRepository:
         selecting a chronological prefix or suffix. Ties are resolved by ID.
         """
         ctes, params = self._sample_ctes(filters, game_limit)
-        db_connection = connection if connection is not None else self.database.connection
-        rows = db_connection.execute(
-            f"""
-            {ctes}
-            SELECT id FROM sampled
-            ORDER BY ((id % 2147483647) * 48271) % 2147483647, id
-            """,
-            params,
-        ).fetchall()
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
+        with lease as db_connection:
+            rows = db_connection.execute(
+                f"""
+                {ctes}
+                SELECT id FROM sampled
+                ORDER BY ((id % 2147483647) * 48271) % 2147483647, id
+                """,
+                params,
+            ).fetchall()
         return tuple(int(row["id"]) for row in rows)
 
     def position_summary(
@@ -286,31 +289,32 @@ class ExplorerRepository:
         if cached is not None:
             return cached
         ctes, params = self._sample_ctes(filters, game_limit)
-        db_connection = connection if connection is not None else self.database.connection
-        row = db_connection.execute(
-            f"""
-            {ctes},
-            matches AS (
-                SELECT s.id AS game_id, p.result
-                FROM sampled s
-                CROSS JOIN explorer_positions p
-                  ON p.game_id = s.id AND p.position_key = ? AND p.first_occurrence = 1
-            )
-            SELECT (SELECT COUNT(*) FROM eligible) AS eligible_games,
-                   (SELECT COUNT(*) FROM sampled) AS selected_games,
-                   (SELECT COUNT(*) FROM indexed) AS indexed_games,
-                   COUNT(*) AS matched_games,
-                   COALESCE(SUM(CASE WHEN result = '1-0' THEN 1 ELSE 0 END), 0) AS white_wins,
-                   COALESCE(SUM(CASE WHEN result = '1/2-1/2' THEN 1 ELSE 0 END), 0) AS draws,
-                   COALESCE(SUM(CASE WHEN result = '0-1' THEN 1 ELSE 0 END), 0) AS black_wins,
-                   COALESCE(SUM(CASE WHEN result IN ('1-0', '1/2-1/2', '0-1') THEN 1 ELSE 0 END), 0)
-                       AS known_results,
-                   COALESCE(SUM(CASE WHEN result IN ('1-0', '1/2-1/2', '0-1') THEN 0 ELSE 1 END), 0)
-                       AS unknown_results
-            FROM matches
-            """,
-            (*params, key),
-        ).fetchone()
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
+        with lease as db_connection:
+            row = db_connection.execute(
+                f"""
+                {ctes},
+                matches AS (
+                    SELECT s.id AS game_id, p.result
+                    FROM sampled s
+                    CROSS JOIN explorer_positions p
+                      ON p.game_id = s.id AND p.position_key = ? AND p.first_occurrence = 1
+                )
+                SELECT (SELECT COUNT(*) FROM eligible) AS eligible_games,
+                       (SELECT COUNT(*) FROM sampled) AS selected_games,
+                       (SELECT COUNT(*) FROM indexed) AS indexed_games,
+                       COUNT(*) AS matched_games,
+                       COALESCE(SUM(CASE WHEN result = '1-0' THEN 1 ELSE 0 END), 0) AS white_wins,
+                       COALESCE(SUM(CASE WHEN result = '1/2-1/2' THEN 1 ELSE 0 END), 0) AS draws,
+                       COALESCE(SUM(CASE WHEN result = '0-1' THEN 1 ELSE 0 END), 0) AS black_wins,
+                       COALESCE(SUM(CASE WHEN result IN ('1-0', '1/2-1/2', '0-1') THEN 1 ELSE 0 END), 0)
+                           AS known_results,
+                       COALESCE(SUM(CASE WHEN result IN ('1-0', '1/2-1/2', '0-1') THEN 0 ELSE 1 END), 0)
+                           AS unknown_results
+                FROM matches
+                """,
+                (*params, key),
+            ).fetchone()
         summary = self._summary_from_row(row)
         self._cache_set(cache_key, summary)
         return summary
@@ -330,27 +334,28 @@ class ExplorerRepository:
         if cached is not None:
             return cached
         ctes, params = self._sample_ctes(filters, game_limit)
-        db_connection = connection if connection is not None else self.database.connection
-        rows = db_connection.execute(
-            f"""
-            {ctes}
-            SELECT p.played_move, p.played_san, COUNT(*) AS games,
-                   SUM(CASE WHEN p.result = '1-0' THEN 1 ELSE 0 END) AS white_wins,
-                   SUM(CASE WHEN p.result = '1/2-1/2' THEN 1 ELSE 0 END) AS draws,
-                   SUM(CASE WHEN p.result = '0-1' THEN 1 ELSE 0 END) AS black_wins,
-                   SUM(CASE WHEN p.result IN ('1-0', '1/2-1/2', '0-1') THEN 1 ELSE 0 END)
-                       AS known_results,
-                   SUM(CASE WHEN p.result IN ('1-0', '1/2-1/2', '0-1') THEN 0 ELSE 1 END)
-                       AS unknown_results
-            FROM sampled s
-            CROSS JOIN explorer_positions p
-              ON p.game_id = s.id AND p.position_key = ? AND p.first_occurrence = 1
-            WHERE p.played_move IS NOT NULL
-            GROUP BY p.played_move, p.played_san
-            ORDER BY games DESC, p.played_san, p.played_move
-            """,
-            (*params, key),
-        ).fetchall()
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
+        with lease as db_connection:
+            rows = db_connection.execute(
+                f"""
+                {ctes}
+                SELECT p.played_move, p.played_san, COUNT(*) AS games,
+                       SUM(CASE WHEN p.result = '1-0' THEN 1 ELSE 0 END) AS white_wins,
+                       SUM(CASE WHEN p.result = '1/2-1/2' THEN 1 ELSE 0 END) AS draws,
+                       SUM(CASE WHEN p.result = '0-1' THEN 1 ELSE 0 END) AS black_wins,
+                       SUM(CASE WHEN p.result IN ('1-0', '1/2-1/2', '0-1') THEN 1 ELSE 0 END)
+                           AS known_results,
+                       SUM(CASE WHEN p.result IN ('1-0', '1/2-1/2', '0-1') THEN 0 ELSE 1 END)
+                           AS unknown_results
+                FROM sampled s
+                CROSS JOIN explorer_positions p
+                  ON p.game_id = s.id AND p.position_key = ? AND p.first_occurrence = 1
+                WHERE p.played_move IS NOT NULL
+                GROUP BY p.played_move, p.played_san
+                ORDER BY games DESC, p.played_san, p.played_move
+                """,
+                (*params, key),
+            ).fetchall()
         result = tuple(
             ExplorerMoveStat(
                 move_uci=str(row["played_move"]),
@@ -379,7 +384,7 @@ class ExplorerRepository:
         if limit < 1:
             raise ValueError("limit must be at least 1")
         filter_sql, params = self._filter_sql(filters)
-        db_connection = connection if connection is not None else self.database.connection
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
         # Drive the scan from ``explorer_positions`` so the position-key index
         # bounds the work to the matching games only, and order by ``p.game_id``
         # -- the index's trailing column -- so a page arrives already in game
@@ -388,19 +393,20 @@ class ExplorerRepository:
         # (the previous form) rescanned every game to reach a rare position.
         # ``p.game_id`` equals ``g.id`` on the join, so the ordering, the keyset
         # cursor and the filters are unchanged.
-        rows = db_connection.execute(
-            f"""
-            SELECT g.id, g.white, g.black, g.result, g.date_played,
-                   g.source_kind, g.white_elo, g.black_elo,
-                   p.played_move, p.played_san
-            FROM explorer_positions p
-            JOIN imported_games g ON g.id = p.game_id
-            WHERE p.position_key = ? AND p.first_occurrence = 1 AND p.game_id > ? {filter_sql}
-            ORDER BY p.game_id
-            LIMIT ?
-            """,
-            (key, after_game_id, *params, limit + 1),
-        ).fetchall()
+        with lease as db_connection:
+            rows = db_connection.execute(
+                f"""
+                SELECT g.id, g.white, g.black, g.result, g.date_played,
+                       g.source_kind, g.white_elo, g.black_elo,
+                       p.played_move, p.played_san
+                FROM explorer_positions p
+                JOIN imported_games g ON g.id = p.game_id
+                WHERE p.position_key = ? AND p.first_occurrence = 1 AND p.game_id > ? {filter_sql}
+                ORDER BY p.game_id
+                LIMIT ?
+                """,
+                (key, after_game_id, *params, limit + 1),
+            ).fetchall()
         has_more = len(rows) > limit
         visible = rows[:limit]
         games = tuple(
@@ -427,51 +433,53 @@ class ExplorerRepository:
         self, key: str, filters: ExplorerFilters = ExplorerFilters(), *, connection=None
     ) -> int:
         filter_sql, params = self._filter_sql(filters)
-        db_connection = connection if connection is not None else self.database.connection
-        if not filter_sql:
-            # ``idx_explorer_first_game_key`` is UNIQUE on (game_id, position_key)
-            # for first_occurrence rows, so a matching game contributes exactly one
-            # row. Counting rows is therefore counting games, and the covering
-            # position-key index answers it without touching ``imported_games``
-            # (which is what made the joined count read every PGN).
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
+        with lease as db_connection:
+            if not filter_sql:
+                # ``idx_explorer_first_game_key`` is UNIQUE on (game_id, position_key)
+                # for first_occurrence rows, so a matching game contributes exactly one
+                # row. Counting rows is therefore counting games, and the covering
+                # position-key index answers it without touching ``imported_games``
+                # (which is what made the joined count read every PGN).
+                row = db_connection.execute(
+                    """
+                    SELECT COUNT(*) AS games
+                    FROM explorer_positions
+                    WHERE position_key = ? AND first_occurrence = 1
+                    """,
+                    (key,),
+                ).fetchone()
+                return int(row["games"])
+            # With filters the metadata columns force the join, but the same
+            # uniqueness means ``COUNT(*)`` already equals ``COUNT(DISTINCT g.id)``
+            # (the PK join cannot duplicate a row) -- skipping the DISTINCT avoids a
+            # corpus-sized temporary B-tree.
             row = db_connection.execute(
-                """
+                f"""
                 SELECT COUNT(*) AS games
-                FROM explorer_positions
-                WHERE position_key = ? AND first_occurrence = 1
+                FROM explorer_positions p
+                JOIN imported_games g ON g.id = p.game_id
+                WHERE p.position_key = ? AND p.first_occurrence = 1 {filter_sql}
                 """,
-                (key,),
+                (key, *params),
             ).fetchone()
             return int(row["games"])
-        # With filters the metadata columns force the join, but the same
-        # uniqueness means ``COUNT(*)`` already equals ``COUNT(DISTINCT g.id)``
-        # (the PK join cannot duplicate a row) -- skipping the DISTINCT avoids a
-        # corpus-sized temporary B-tree.
-        row = db_connection.execute(
-            f"""
-            SELECT COUNT(*) AS games
-            FROM explorer_positions p
-            JOIN imported_games g ON g.id = p.game_id
-            WHERE p.position_key = ? AND p.first_occurrence = 1 {filter_sql}
-            """,
-            (key, *params),
-        ).fetchone()
-        return int(row["games"])
 
     def game_at_position(
         self, game_id: int, key: str, *, connection=None
     ) -> tuple[str | None, int | None]:
-        db_connection = connection if connection is not None else self.database.connection
-        row = db_connection.execute(
-            """
-            SELECT g.pgn, p.ply
-            FROM imported_games g
-            LEFT JOIN explorer_positions p
-              ON p.game_id = g.id AND p.position_key = ? AND p.first_occurrence = 1
-            WHERE g.id = ?
-            """,
-            (key, game_id),
-        ).fetchone()
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
+        with lease as db_connection:
+            row = db_connection.execute(
+                """
+                SELECT g.pgn, p.ply
+                FROM imported_games g
+                LEFT JOIN explorer_positions p
+                  ON p.game_id = g.id AND p.position_key = ? AND p.first_occurrence = 1
+                WHERE g.id = ?
+                """,
+                (key, game_id),
+            ).fetchone()
         if row is None:
             return None, None
         return row["pgn"], int(row["ply"]) if row["ply"] is not None else None
@@ -488,27 +496,29 @@ class ExplorerRepository:
         # ``indexed_plies`` are plain row counts, and ``positions`` can be
         # answered from the covering ``idx_explorer_position_key`` index, so the
         # query no longer scales with the corpus join size.
-        db_connection = connection if connection is not None else self.database.connection
-        row = db_connection.execute(
-            """
-            SELECT (SELECT COUNT(*) FROM imported_games) AS games,
-                   (SELECT COUNT(DISTINCT position_key) FROM explorer_positions) AS positions,
-                   (SELECT COUNT(*) FROM explorer_positions) AS indexed_plies
-            """
-        ).fetchone()
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
+        with lease as db_connection:
+            row = db_connection.execute(
+                """
+                SELECT (SELECT COUNT(*) FROM imported_games) AS games,
+                       (SELECT COUNT(DISTINCT position_key) FROM explorer_positions) AS positions,
+                       (SELECT COUNT(*) FROM explorer_positions) AS indexed_plies
+                """
+            ).fetchone()
         summary = (int(row["games"]), int(row["positions"]), int(row["indexed_plies"]))
         self._cache_set(cache_key, summary)
         return summary
 
     def index_readiness(self, *, connection=None) -> tuple[str, str | None]:
-        db_connection = connection if connection is not None else self.database.connection
-        row = db_connection.execute(
-            """
-            SELECT backfill_status, backfill_error
-            FROM explorer_index_state
-            WHERE id = 1
-            """
-        ).fetchone()
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
+        with lease as db_connection:
+            row = db_connection.execute(
+                """
+                SELECT backfill_status, backfill_error
+                FROM explorer_index_state
+                WHERE id = 1
+                """
+            ).fetchone()
         if row is None:
             raise RuntimeError("Explorer index state is missing")
         return str(row["backfill_status"]), row["backfill_error"]
@@ -519,10 +529,11 @@ class ExplorerRepository:
         cached = self._cache_get(cache_key)
         if cached is not None:
             return cached
-        db_connection = connection if connection is not None else self.database.connection
-        rows = db_connection.execute(
-            "SELECT DISTINCT source_kind FROM imported_games ORDER BY source_kind"
-        ).fetchall()
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
+        with lease as db_connection:
+            rows = db_connection.execute(
+                "SELECT DISTINCT source_kind FROM imported_games ORDER BY source_kind"
+            ).fetchall()
         sources = tuple(str(row["source_kind"]) for row in rows if row["source_kind"])
         self._cache_set(cache_key, sources)
         return sources
@@ -533,10 +544,11 @@ class ExplorerRepository:
         cached = self._cache_get(cache_key)
         if cached is not None:
             return cached
-        db_connection = connection if connection is not None else self.database.connection
-        rows = db_connection.execute(
-            "SELECT DISTINCT variant FROM imported_games ORDER BY variant"
-        ).fetchall()
+        lease = contextlib.nullcontext(connection) if connection is not None else self.database.shared_read()
+        with lease as db_connection:
+            rows = db_connection.execute(
+                "SELECT DISTINCT variant FROM imported_games ORDER BY variant"
+            ).fetchall()
         variants = tuple(str(row["variant"]) for row in rows if row["variant"])
         self._cache_set(cache_key, variants)
         return variants

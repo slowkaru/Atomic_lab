@@ -363,6 +363,9 @@ class SettingsPage(QWidget):
         self._storage_cancellable = False
         self._storage_operation = "The storage operation"
         self._storage_retry: Callable[[], None] | None = None
+        # Phase 10K.4: set once the application starts shutting down; no new
+        # storage work may be launched and completion dialogs are suppressed.
+        self._shutting_down = False
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt override
         super().showEvent(event)
@@ -437,7 +440,7 @@ class SettingsPage(QWidget):
         shown to the user is translated (never a raw traceback) while the full
         diagnostic is logged by :func:`describe_storage_error`.
         """
-        if self._storage_busy:
+        if self._shutting_down or self._storage_busy:
             return
         self._storage_operation = operation
         self._storage_retry = retry
@@ -466,7 +469,12 @@ class SettingsPage(QWidget):
         """Present a storage failure as a friendly message; keep the details logged."""
         message = describe_storage_error(exc, operation=self._storage_operation)
         retry = self._storage_retry
+        # Mandatory cleanup runs first, even during shutdown.
         self._set_storage_busy(False)
+        if self._shutting_down:
+            # No dialog and no retry path once the application is shutting down.
+            LOGGER.info("Storage failure during shutdown suppressed: %s", message.title)
+            return
         self._refresh_storage_status()
         box = QMessageBox(self)
         box.setWindowTitle(message.title)
@@ -515,6 +523,8 @@ class SettingsPage(QWidget):
 
     def _on_backup_done(self, metadata: object) -> None:
         self._set_storage_busy(False)
+        if self._shutting_down:
+            return
         self._refresh_storage_status()
         if metadata is None:
             QMessageBox.information(
@@ -552,6 +562,8 @@ class SettingsPage(QWidget):
 
     def _on_index_maintenance_done(self, report: object) -> None:
         self._set_storage_busy(False)
+        if self._shutting_down:
+            return
         self._refresh_storage_status()
         if getattr(report, "cancelled", False):
             QMessageBox.information(
@@ -627,6 +639,10 @@ class SettingsPage(QWidget):
 
     def _on_restore_done(self, metadata: object) -> None:
         self._set_storage_busy(False)
+        if self._shutting_down:
+            # Cleanup (relay release, busy flag) is done; suppress both the
+            # dialog and the page-refresh signal while the application exits.
+            return
         self._refresh_storage_status()
         QMessageBox.information(
             self,
@@ -642,16 +658,27 @@ class SettingsPage(QWidget):
         """Whether a storage task is currently running (used by window shutdown)."""
         return self._storage_busy
 
-    def shutdown_storage(self) -> None:
-        """Stop storage work before the application closes.
+    def notify_shutdown(self) -> None:
+        """Enter shutdown: refuse new storage work and cancel what can be stopped.
 
-        A cancellable task is asked to stop; the pool is then drained so no
-        worker is still touching the database when the connection closes. A
-        restoration, which is not cancellable, is allowed to finish - it must
-        never be interrupted mid-replacement.
+        Phase 10K.4: called by ``MainWindow.closeEvent`` before the asynchronous
+        drain begins.  Once set, ``_start_storage_task`` rejects new backup,
+        restore or maintenance launches and the completion callbacks suppress
+        their dialogs and follow-up signals (while still performing mandatory
+        cleanup).
+        """
+        self._shutting_down = True
+        self.request_storage_cancel()
+
+    def shutdown_storage(self) -> None:
+        """Cancel any cancellable storage task.
+
+        Phase 10K.2: we no longer call ``waitForDone`` here because doing so on
+        the GUI thread blocks the event loop.  The window's async drain timer
+        (``_poll_shutdown_drain``) queries ``is_storage_busy()`` and waits for
+        the pool to become idle before closing the database.
         """
         self.request_storage_cancel()
-        self._storage_pool.waitForDone()
 
     def _add_color_row(self, form: QFormLayout, label: str, attribute: str) -> None:
         editor = QLineEdit()

@@ -131,6 +131,8 @@ class ExplorePage(QWidget):
         self._latest_matching_count = 0
         self._filter_layout_mode = ""
         self._control_layout_mode = ""
+        # Phase 10K.2: central shutdown gate.
+        self._shutting_down = False
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(300)
@@ -1009,6 +1011,12 @@ class ExplorePage(QWidget):
     def _start_worker(
         self, function, on_result, on_error, *, cancel_event=None
     ) -> _ExplorerWorker:
+        # Phase 10K.2: central shutdown gate — never start a new worker once shutdown begins.
+        if self._shutting_down:
+            # Create a dummy worker that will never be started; the callback will
+            # not be called because we return early. Callers that await a result
+            # should handle the absence of a worker gracefully.
+            return _ExplorerWorker(lambda: None, cancel_event)
         worker = _ExplorerWorker(function, cancel_event)
         # Route through a relay parented to this page so the callbacks keep Qt's
         # queued cross-thread delivery (and auto-disconnect if the page dies).
@@ -1018,8 +1026,27 @@ class ExplorePage(QWidget):
         self._worker_pool.start(worker)
         return worker
 
+    def notify_shutdown(self) -> None:
+        """Phase 10K.2: set the shutdown gate so no new workers can be launched."""
+        self._shutting_down = True
+        if self._query_cancel is not None:
+            self._query_cancel.set()
+        self._cancel_analysis()
+        self._cancel_threat_analysis()
+        self._backfill_timer.stop()
+        self._debounce.stop()
+
+    def is_running(self) -> bool:
+        """Return True if any worker pool still has running threads."""
+        return self._worker_pool.activeThreadCount() > 0
+
     @Slot(object)
     def _query_done(self, result) -> None:
+        # Phase 10K.2: a completion callback must not update the interface once
+        # shutdown has started. There is no mandatory cleanup here, so returning
+        # early is safe.
+        if self._shutting_down:
+            return
         if result is None:
             return
         (
@@ -1142,7 +1169,11 @@ class ExplorePage(QWidget):
         token, message = failure
         if token != self._query_token:
             return
+        # Mandatory cleanup (busy state) always runs, even during shutdown.
         self._loading = False
+        # Phase 10K.4: suppress the status message once shutdown has started.
+        if self._shutting_down:
+            return
         self.status_label.setText(f"Explorer query failed: {message}")
 
     def _on_game_limit_changed(self, _index: int) -> None:
@@ -1384,6 +1415,9 @@ class ExplorePage(QWidget):
 
     @Slot(object)
     def _next_games_done(self, result) -> None:
+        # Phase 10K.4: no page update once shutdown has started.
+        if self._shutting_down:
+            return
         if result is None:
             return
         token, key, page = result
@@ -1426,6 +1460,9 @@ class ExplorePage(QWidget):
 
     @Slot(object)
     def _matching_game_loaded(self, result) -> None:
+        # Phase 10K.4: no session swap or page update once shutdown has started.
+        if self._shutting_down:
+            return
         if result is None:
             return
         token, key, session, error = result
@@ -1477,6 +1514,10 @@ class ExplorePage(QWidget):
 
     @Slot(object)
     def _source_game_loaded(self, result) -> None:
+        # Phase 10K.4: never emit the open-in-analysis request once shutdown has
+        # started -- the window is closing and must not navigate.
+        if self._shutting_down:
+            return
         if result is None:
             return
         token, key, pgn, ply, error = result
@@ -1664,8 +1705,12 @@ class ExplorePage(QWidget):
         token, fen, analysis = result
         if token != self._analysis_token or fen != self.session.fen():
             return
+        # Mandatory cleanup first, even during shutdown.
         self._analysis_running = False
         self._analysis_fen = ""
+        # Phase 10K.4: no engine UI update once shutdown has started.
+        if self._shutting_down:
+            return
         if analysis.fen != fen:
             self._clear_engine_result()
             self.engine_status.setText(
@@ -1680,8 +1725,12 @@ class ExplorePage(QWidget):
         token, message = failure
         if token != self._analysis_token:
             return
+        # Mandatory cleanup first, even during shutdown.
         self._analysis_running = False
         self._analysis_fen = ""
+        # Phase 10K.4: no engine UI update once shutdown has started.
+        if self._shutting_down:
+            return
         if self._analysis_cancel.is_set():
             self.engine_status.setText("Position analysis cancelled.")
         else:
@@ -1845,6 +1894,9 @@ class ExplorePage(QWidget):
             return
         self._threat_running_fen = ""
         self._threat_for_fen = current_fen
+        # Phase 10K.4: no threat-arrow UI update once shutdown has started.
+        if self._shutting_down:
+            return
         if analysis.fen != threat_fen:
             self._threat_result = None
             self.board.set_threat_arrows([])
@@ -1886,7 +1938,11 @@ class ExplorePage(QWidget):
         token, fen, message = failure
         if token != self._threat_token or fen != self.session.fen():
             return
+        # Mandatory cleanup first, even during shutdown.
         self._threat_running_fen = ""
+        # Phase 10K.4: no threat-arrow UI update once shutdown has started.
+        if self._shutting_down:
+            return
         if self._threat_cancel.is_set():
             return
         self.board.set_threat_arrows([])
@@ -1918,7 +1974,12 @@ class ExplorePage(QWidget):
 
     @Slot(object)
     def _backfill_done(self, progress: BackfillProgress) -> None:
+        # Mandatory cleanup first, even during shutdown.
         self._backfill_active = False
+        # Phase 10K.4: never reschedule the backfill timer or refresh the page
+        # while the application is shutting down.
+        if self._shutting_down:
+            return
         if progress.processed_games:
             self.status_label.setText(
                 f"Explorer index backfill: checked {progress.processed_games} games; "
@@ -1936,16 +1997,16 @@ class ExplorePage(QWidget):
 
     @Slot(str)
     def _backfill_failed(self, message: str) -> None:
+        # Mandatory cleanup first, even during shutdown.
         self._backfill_active = False
+        if self._shutting_down:
+            return
         self.status_label.setText(f"Explorer index backfill failed: {message}")
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
-        self._backfill_timer.stop()
-        self._debounce.stop()
-        if self._query_cancel is not None:
-            self._query_cancel.set()
-        self._cancel_analysis()
-        self._cancel_threat_analysis()
+        # Phase 10K.2: do not call waitForDone() here — it blocks the GUI thread.
+        # The MainWindow's async shutdown drain (_poll_shutdown_drain) waits for
+        # all page worker pools to become idle before closing the database.
+        self.notify_shutdown()
         self._worker_pool.clear()
-        self._worker_pool.waitForDone()
         super().closeEvent(event)

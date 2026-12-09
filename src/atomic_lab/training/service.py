@@ -723,15 +723,16 @@ class TrainingService:
 
     def _imported_game_for_position(self, position_id: int):
         """Look up the imported game that contains a given position."""
-        row = self.database.connection.execute(
-            """
-            SELECT g.white, g.black, g.result
-            FROM imported_positions p
-            JOIN imported_games g ON p.game_id = g.id
-            WHERE p.id = ?
-            """,
-            (position_id,),
-        ).fetchone()
+        with self.database.shared_read() as connection:
+            row = connection.execute(
+                """
+                SELECT g.white, g.black, g.result
+                FROM imported_positions p
+                JOIN imported_games g ON p.game_id = g.id
+                WHERE p.id = ?
+                """,
+                (position_id,),
+            ).fetchone()
         if row is None:
             return None
         return type("Game", (), {"white": row["white"], "black": row["black"], "result": row["result"]})()

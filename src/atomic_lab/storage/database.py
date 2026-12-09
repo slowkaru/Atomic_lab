@@ -16,11 +16,20 @@ from atomic_lab.config import (
     BACKUP_RETENTION,
 )
 from atomic_lab.storage import backup as backup_store
-from atomic_lab.storage.process_lock import DatabaseProcessLock, ProcessLockTimeout
+from atomic_lab.storage.process_lock import (
+    DatabaseProcessLock,
+    ProcessLockReleaseError,
+    ProcessLockTimeout,
+)
 from atomic_lab.storage.write_coordinator import BoundedWriteQueue, WriteCoordinator
 
 
 SCHEMA_VERSION = 13
+
+# Phase 10K.1: bounded wait for the shared-connection reader drain at close /
+# reopen.  Callers that need to retry (a GUI shutdown) may catch
+# :class:`SharedReadersBusy` and try again after a short delay.
+SHARED_READER_DRAIN_TIMEOUT = 2.0
 
 # The shared GUI connection is used from several threads (the GUI thread plus
 # the import/training ``QThreadPool`` workers that call repositories directly).
@@ -249,6 +258,23 @@ class SharedConnectionUnusable(RuntimeError):
     operations. The connection becomes usable again only after a controlled
     reopen (:meth:`Database._reopen_shared_connection`) has succeeded.
     """
+
+
+class UnresolvedConnection:
+    """A tracked independent connection whose physical ``close()`` failed.
+
+    Phase 10K.3: when a ``read_connection`` / ``write_connection`` lease cannot
+    physically close its handle, the handle may still be open. It is retained
+    here (with the recorded error) instead of being lost, its reader lease stays
+    counted, and the lifecycle operations (close / reopen / restore) stay blocked
+    until :meth:`Database.cleanup_unresolved_connections` closes it for real.
+    """
+
+    __slots__ = ("connection", "error")
+
+    def __init__(self, connection, error: BaseException) -> None:
+        self.connection = connection
+        self.error = error
 
 
 class TransactionStateUnverified(RuntimeError):
@@ -518,6 +544,34 @@ class Database:
         # situation is closed immediately without marking
         # (see ``_invalidate_connection``).
         self._shared_connection_broken = False
+        self._shared_connection_uncertain = False
+        # Phase 10K.1: reader lease tracking.
+        # ``_active_readers`` counts all currently live shared_read() leases plus
+        # any open read_connection() / write_connection() contexts.  It is
+        # incremented inside the respective context-manager entry point (under
+        # ``_readers_lock``) and decremented on exit.  ``close()`` and
+        # ``_reopen_shared_connection()`` wait (bounded) for it to reach zero
+        # before physically touching the handle.
+        # ``_readers_draining`` closes admission for the full lifecycle operation,
+        # from reader drain through physical close/replacement and publication.
+        self._readers_lock = threading.Condition()
+        self._active_readers: int = 0
+        self._readers_draining: bool = False
+        # Once permanently closed, no public reader or connection entry is
+        # admitted, even after the drain itself has completed.
+        self._permanently_closed: bool = False
+        # Phase 10K.3: independent-connection cleanup registry. When an
+        # independent (worker/reader) connection's physical ``close()`` fails,
+        # the handle may still be open; it is retained here (with the recorded
+        # error) so it is never lost, its reader lease stays counted in
+        # ``_active_readers``, and the lifecycle operations (close / reopen /
+        # restore) remain blocked until ``cleanup_unresolved_connections`` closes
+        # it for real. Guarded by its own lock so the registry never widens the
+        # ``_readers_lock`` critical section.
+        self._unresolved_lock = threading.Lock()
+        self._unresolved_connections: list[UnresolvedConnection] = []
+        # Alias used in tests via monkeypatch.
+        self._readers_ready = self._readers_lock
         # In-process write coordination (Phase 6): every mutation funnels
         # through this gate so application writes can never race exclusive
         # maintenance or a reset. See ``storage/write_coordinator.py``.
@@ -572,7 +626,11 @@ class Database:
         # controlled publication seam assigns it and clears the unusable marker
         # together, under ``_lock``. A failed open above left both the old handle
         # and the marker untouched.
-        self._publish_shared_connection(connection)
+        try:
+            self._publish_shared_connection(connection)
+        except BaseException:
+            self._close_quietly(connection)
+            raise
 
     def _publish_shared_connection(self, connection) -> None:
         """Publish a freshly opened, fully initialized shared handle (private).
@@ -588,6 +646,7 @@ class Database:
         with self._lock:
             self._connection = connection
             self._shared_connection_broken = False
+            self._shared_connection_uncertain = False
 
     def _reopen_shared_connection(self) -> None:
         """Controlled reopen: the supported way to clear :attr:`shared_connection_broken`.
@@ -602,6 +661,7 @@ class Database:
         """
         with self._writes.maintenance_lease():
             with self._cross_process_owned(CROSS_PROCESS_WRITE_TIMEOUT):
+                self._drain_shared_readers(SHARED_READER_DRAIN_TIMEOUT)
                 with self._lock:
                     self._reopen_shared_connection_locked()
 
@@ -623,6 +683,36 @@ class Database:
         that fails leaves the connection marked unusable rather than pretending it
         was repaired.
         """
+        existing = getattr(self, "_connection", None)
+        try:
+            self._assert_shared_connection_can_reopen(existing)
+        except BaseException:
+            self._release_reader_admission()
+            raise
+        if existing is not None:
+            self._shared_connection_broken = True
+            try:
+                existing.close()
+            except BaseException:
+                self._shared_connection_broken = True
+                self._shared_connection_uncertain = True
+                raise
+            self._connection = None
+        try:
+            self._open_shared_connection()
+        except BaseException:
+            # The replacement could not be opened and initialized: the database
+            # stays unusable rather than pretending the reopen repaired it.
+            with self._lock:
+                self._shared_connection_broken = True
+                self._shared_connection_uncertain = True
+            raise
+        with self._readers_lock:
+            self._permanently_closed = False
+            self._readers_draining = False
+            self._readers_lock.notify_all()
+
+    def _assert_shared_connection_can_reopen(self, existing) -> None:
         if str(self.path) == ":memory:":
             raise SharedConnectionUnusable(
                 "a :memory: database cannot be reopened without losing its data"
@@ -631,7 +721,6 @@ class Database:
             raise SharedConnectionUnusable(
                 "cannot reopen the shared connection while a transaction is active"
             )
-        existing = getattr(self, "_connection", None)
         if (
             existing is not None
             and not self._shared_connection_broken
@@ -640,16 +729,6 @@ class Database:
             raise SharedConnectionUnusable(
                 "cannot reopen the shared connection while a transaction is active"
             )
-        if existing is not None:
-            self._close_quietly(existing)
-        try:
-            self._open_shared_connection()
-        except BaseException:
-            # The replacement could not be opened and initialized: the database
-            # stays unusable rather than pretending the reopen repaired it.
-            with self._lock:
-                self._shared_connection_broken = True
-            raise
 
     def _assert_shared_connection_usable(self) -> None:
         """Refuse to use the shared connection while it is marked unusable.
@@ -659,12 +738,170 @@ class Database:
         :class:`SharedConnectionUnusable` so a connection left unsafe by an
         earlier unrecoverable failure can never silently keep accepting work.
         """
-        if self._shared_connection_broken:
-            raise SharedConnectionUnusable(
-                "the shared database connection was left in an unusable state by an "
-                "earlier unrecoverable failure; it must be reopened through the "
-                "controlled reopen before further use"
-            )
+        with self._readers_lock:
+            if self._permanently_closed:
+                raise SharedConnectionUnusable(
+                    "the shared database connection has been permanently closed"
+                )
+            if self._shared_connection_uncertain or self._shared_connection_broken:
+                raise SharedConnectionUnusable(
+                    "the shared database connection was left in an unusable state by an "
+                    "earlier unrecoverable failure; it must be reopened through the "
+                    "controlled reopen before further use"
+                )
+            if self._readers_draining:
+                raise SharedReadersBusy(
+                    "a drain is in progress; new database readers are not allowed"
+                )
+
+    @property
+    def shared_connection_broken(self) -> bool:
+        """True when the shared connection is marked unusable."""
+        return self._shared_connection_broken
+
+    def _register_reader(self, *, allow_broken: bool = False) -> None:
+        """Atomically enforce reader admission and take a reader lease."""
+        with self._readers_lock:
+            if self._permanently_closed:
+                raise SharedConnectionUnusable(
+                    "the shared database connection has been permanently closed"
+                )
+            if self._shared_connection_uncertain:
+                raise SharedConnectionUnusable(
+                    "the shared database connection state is uncertain"
+                )
+            if self._readers_draining:
+                raise SharedReadersBusy(
+                    "a drain is in progress; new database readers are not allowed"
+                )
+            if self._shared_connection_broken and not allow_broken:
+                raise SharedConnectionUnusable(
+                    "the shared database connection is unusable and must be reopened"
+                )
+            self._active_readers += 1
+
+    def _register_reader_no_broken_check(self) -> None:
+        """Take a recovery-read lease while still enforcing lifecycle gates."""
+        self._register_reader(allow_broken=True)
+
+    def _unregister_reader(self) -> None:
+        with self._readers_lock:
+            self._active_readers -= 1
+            self._readers_lock.notify_all()
+
+    def _release_reader_admission(self) -> None:
+        with self._readers_lock:
+            if not self._permanently_closed:
+                self._readers_draining = False
+            self._readers_lock.notify_all()
+
+    def _drain_shared_readers(self, timeout: float | None = None) -> None:
+        """Wait up to ``timeout`` seconds for all active readers to finish.
+
+        Raises :class:`SharedReadersBusy` when readers have not drained before
+        the deadline. A successful drain retains the closed admission gate for
+        the lifecycle operation that owns it. Failed drains reopen admission.
+
+        Called while holding the in-process maintenance lease (and optionally
+        the cross-process mutex) but NOT holding ``_lock``: a finishing reader
+        may need ``_lock`` to release its lease, so the drain must not hold it.
+        """
+        timeout = SHARED_READER_DRAIN_TIMEOUT if timeout is None else timeout
+        with self._readers_lock:
+            self._readers_draining = True
+            self._readers_lock.notify_all()
+            try:
+                drained = self._readers_lock.wait_for(
+                    lambda: self._active_readers == 0,
+                    timeout=timeout,
+                )
+            except BaseException:
+                if not self._permanently_closed:
+                    self._readers_draining = False
+                self._readers_lock.notify_all()
+                raise
+            if not drained:
+                if not self._permanently_closed:
+                    self._readers_draining = False
+                self._readers_lock.notify_all()
+                raise SharedReadersBusy(
+                    f"shared-connection readers did not drain within {timeout:.1f}s; "
+                    "the lifecycle operation was deferred"
+                )
+
+    @contextmanager
+    def shared_read(self):
+        """Yield the shared GUI connection under a reader lease.
+
+        Phase 10K.1: every caller that may access the shared handle outside a
+        full ``transaction()`` block must do so through this context manager so
+        the reader count is tracked and ``close()`` / ``_reopen_shared_connection()``
+        can wait for all readers to finish before physically touching the handle.
+
+        Refused (raises :class:`SharedConnectionUnusable`) when the shared
+        connection is marked unusable.  Refused (raises :class:`SharedReadersBusy`)
+        while a drain is in progress (a close or reopen is waiting for readers to
+        finish).
+        """
+        self._register_reader()
+        try:
+            # For :memory: databases the shared connection is used directly
+            # (there is no independent file to open), held under _lock just as
+            # read_connection / write_connection do.
+            if self.path == Path(":memory:"):
+                with self._lock:
+                    yield self._connection
+            else:
+                yield self._connection
+        finally:
+            with self._readers_lock:
+                self._active_readers -= 1
+                self._readers_lock.notify_all()
+
+    def _close_independent_connection(self, connection) -> None:
+        """Close an independent connection, retaining it if the close fails.
+
+        Phase 10K.3. On success the reader lease is released. If the underlying
+        ``close`` raises, the handle may still be open, so it must not be
+        unregistered: it is recorded in :attr:`_unresolved_connections` (with the
+        failure) and its reader lease stays counted, so close / reopen / restore
+        remain blocked and the handle is never silently lost. The failure is
+        re-raised so the caller observes it.
+        """
+        try:
+            connection.close()
+        except BaseException as exc:
+            with self._unresolved_lock:
+                self._unresolved_connections.append(
+                    UnresolvedConnection(connection, exc)
+                )
+            raise
+        self._unregister_reader()
+
+    def cleanup_unresolved_connections(self) -> int:
+        """Retry closing every unresolved independent connection.
+
+        Phase 10K.3. Returns the number of handles that are *still* unresolved
+        (whose physical close failed again). Each handle that closes
+        successfully is dropped from the registry and its reader lease released,
+        so ``_active_readers`` returns to its correct value only once every
+        handle is genuinely closed -- it is never decremented to make shutdown
+        finish.
+        """
+        with self._unresolved_lock:
+            pending = list(self._unresolved_connections)
+        remaining: list[UnresolvedConnection] = []
+        for record in pending:
+            try:
+                record.connection.close()
+            except BaseException as exc:
+                record.error = exc
+                remaining.append(record)
+            else:
+                self._unregister_reader()
+        with self._unresolved_lock:
+            self._unresolved_connections = remaining
+        return len(remaining)
 
     @property
     def connection(self):
@@ -1489,6 +1726,7 @@ class Database:
                 connection.execute("DELETE FROM explanation_cache")
 
     def schema_version(self) -> int:
+        self._assert_shared_connection_usable()
         return int(self._connection.execute("PRAGMA user_version").fetchone()[0])
 
     def schema_compatibility_ready(self) -> bool:
@@ -1512,6 +1750,7 @@ class Database:
         metadata cannot be read) has no state to report, so this returns ``None``
         instead of raising, letting a status display degrade gracefully.
         """
+        self._assert_shared_connection_usable()
         try:
             return self._read_state_on(self._connection)
         except (MigrationError, sqlite3.DatabaseError):
@@ -1674,6 +1913,8 @@ class Database:
         touching the shared GUI-thread handle; when omitted the shared
         connection is used.
         """
+        if connection is None:
+            self._assert_shared_connection_usable()
         reader = self._connection if connection is None else connection
         try:
             return self._read_state_on(reader) in _COVERAGE_STATES
@@ -1692,6 +1933,7 @@ class Database:
         whose coverage was already recorded are False, so a completed migration
         never repeats the pass unnecessarily.
         """
+        self._assert_shared_connection_usable()
         return self._coverage_reconciliation_needed_on(self._connection)
 
     def _coverage_reconciliation_needed_on(self, connection) -> bool:
@@ -2010,6 +2252,8 @@ class Database:
         a caller inspect from a worker-owned handle; when omitted the shared
         GUI-thread connection is used.
         """
+        if connection is None:
+            self._assert_shared_connection_usable()
         reader = self._connection if connection is None else connection
         for name in (_EXPLORER_SHADOW_INDEX, _EXPLORER_LEGACY_INDEX):
             definition = self._index_definition(reader, name)
@@ -2919,16 +3163,45 @@ class Database:
             # whole replacement; the durable owner row is not rewritten here
             # because the database file itself is replaced by the backup.
             with self._cross_process_owned(CROSS_PROCESS_WRITE_TIMEOUT):
+                self._drain_shared_readers(SHARED_READER_DRAIN_TIMEOUT)
                 with self._lock:
-                    self._connection.close()
                     try:
-                        return backup_store.restore_backup_file(
+                        self._assert_shared_connection_can_reopen(self._connection)
+                    except BaseException:
+                        self._release_reader_admission()
+                        raise
+                    self._shared_connection_broken = True
+                    try:
+                        self._connection.close()
+                    except BaseException:
+                        self._shared_connection_uncertain = True
+                        raise
+                    self._connection = None
+                    restore_error = None
+                    metadata = None
+                    try:
+                        metadata = backup_store.restore_backup_file(
                             backup_path,
                             self.path,
                             expected_schema_version=expected_schema_version,
                         )
-                    finally:
+                    except BaseException as exc:
+                        restore_error = exc
+                    try:
                         self._reopen_shared_connection_locked()
+                    except BaseException as reopen_error:
+                        if restore_error is not None:
+                            add_note = getattr(restore_error, "add_note", None)
+                            if add_note is not None:
+                                add_note(
+                                    "Reopening the database after the restore failure "
+                                    f"also failed: {reopen_error!r}"
+                                )
+                            raise restore_error from reopen_error
+                        raise
+                    if restore_error is not None:
+                        raise restore_error
+                    return metadata
 
     # ------------------------------------------------------------------ #
     # Cross-process maintenance ownership (Phase 7)
@@ -2985,16 +3258,8 @@ class Database:
         if self._process_lock is None:
             yield None
             return
-        result = self._process_lock.acquire(timeout)
-        if not result.acquired:
-            raise ProcessLockTimeout(
-                f"timed out after {timeout}s waiting for exclusive database ownership "
-                f"of {self.path!r}; another Atomic Lab process holds it"
-            )
-        try:
+        with self._process_lock.hold(timeout) as result:
             yield self._recover_interrupted_ownership(abandoned=result.abandoned)
-        finally:
-            self._process_lock.release()
 
     def _record_maintenance_owner(self, *, recovery: str | None = None) -> None:
         """Record diagnostic ownership metadata for a maintenance run.
@@ -3047,9 +3312,13 @@ class Database:
 
     def _read_migration_state_and_owner(self) -> tuple[str, str | None]:
         """Read the durable maintenance state and its recorded owner marker."""
-        row = self._connection.execute(
-            "SELECT state, owner FROM migration_maintenance WHERE id = 1"
-        ).fetchone()
+        self._register_reader_no_broken_check()
+        try:
+            row = self._connection.execute(
+                "SELECT state, owner FROM migration_maintenance WHERE id = 1"
+            ).fetchone()
+        finally:
+            self._unregister_reader()
         if row is None:
             raise MigrationError("migration_maintenance singleton row is missing")
         state = row["state"]
@@ -3066,10 +3335,14 @@ class Database:
         predates the Explorer index, or is unreadable mid-recovery, reports
         ``None``.
         """
+        self._register_reader_no_broken_check()
         try:
-            return self.matching_explorer_covering_index()
-        except sqlite3.DatabaseError:
-            return None
+            try:
+                return self.matching_explorer_covering_index(self._connection)
+            except sqlite3.DatabaseError:
+                return None
+        finally:
+            self._unregister_reader()
 
     def _recover_interrupted_ownership(self, *, abandoned: bool) -> str | None:
         """Reconcile an interrupted maintenance phase against durable state + catalog.
@@ -3430,9 +3703,20 @@ class Database:
         only ever taken after admission, so a maintenance owner (which never
         holds a normal admission) can always take them without waiting behind a
         deferred writer.
+
+        Lifecycle revalidation (Phase 10K.3): the pre-admission check can be
+        preempted -- ``close()`` may complete while this transaction is parked
+        before admission. The shared-connection state is therefore rechecked
+        *after* admission is granted and before SQLite is touched, so a
+        transaction that resumes behind a shutdown is refused
+        (:class:`SharedConnectionUnusable`) instead of running on a closed
+        connection.
         """
         self._assert_shared_connection_usable()
         with self._writes.write_admission():
+            # Revalidate after admission: a concurrent close may have completed
+            # while this transaction was parked before the gate.
+            self._assert_shared_connection_usable()
             with self.cross_process_lock():
                 with self._lock:
                     connection = self._connection
@@ -3506,9 +3790,22 @@ class Database:
         * the interactive savepoint is scoped and safely named, and admission,
           the cross-process mutex and ``_lock`` remain held re-entrantly by the
           same thread in the established order.
+
+        Lifecycle revalidation (Phase 10K.3): the shared-connection usability
+        check below can be preempted by a concurrent ``close()`` that completes
+        before this transaction reaches admission. The state is therefore
+        rechecked *after* admission is granted and before SQLite is touched, so
+        a transaction that was waiting behind shutdown is refused
+        (:class:`SharedConnectionUnusable`) rather than resuming on a closed
+        connection. A re-entrant (nested) admission by the same thread simply
+        re-observes the already-validated state.
         """
         self._assert_shared_connection_usable()
+        transaction_committed = False
         with self._writes.write_admission():
+            # Revalidate after admission: a concurrent close may have completed
+            # while this transaction was parked before the gate.
+            self._assert_shared_connection_usable()
             try:
                 with self.cross_process_lock(timeout):
                     with self._lock:
@@ -3534,6 +3831,7 @@ class Database:
                                     )
                                 try:
                                     self._connection.commit()
+                                    transaction_committed = True
                                 except BaseException as commit_exc:
                                     self._recover_failed_commit(
                                         self._connection,
@@ -3554,6 +3852,10 @@ class Database:
                                     yield self._connection
                             finally:
                                 self._txn_state.depth = depth
+            except ProcessLockReleaseError as exc:
+                if transaction_committed:
+                    exc.transaction_committed = True
+                raise
             except ProcessLockTimeout as exc:
                 raise DatabaseBusyError(
                     f"another Atomic Lab process is writing {self.path.name!r}; the "
@@ -3563,20 +3865,27 @@ class Database:
 
     @contextmanager
     def read_connection(self):
-        self._assert_shared_connection_usable()
-        if self.path == Path(":memory:"):
-            with self._lock:
-                yield self._connection
-            return
-
-        uri = f"{self.path.resolve().as_uri()}?mode=ro"
-        connection = sqlite3.connect(uri, uri=True, timeout=5.0)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA query_only = ON")
+        self._register_reader()
+        connection = None
         try:
+            if self.path == Path(":memory:"):
+                with self._lock:
+                    yield self._connection
+                return
+
+            uri = f"{self.path.resolve().as_uri()}?mode=ro"
+            connection = sqlite3.connect(uri, uri=True, timeout=5.0)
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only = ON")
             yield connection
         finally:
-            connection.close()
+            if connection is None:
+                self._unregister_reader()
+            else:
+                # A failed physical close leaves the handle possibly open: it is
+                # retained and tracked and its lease stays counted (Phase 10K.3)
+                # instead of being silently dropped.
+                self._close_independent_connection(connection)
 
     @contextmanager
     def write_connection(self):
@@ -3595,28 +3904,71 @@ class Database:
         the database is not in a trustworthy state until it is reopened, so no
         read or write path may silently proceed.
         """
-        self._assert_shared_connection_usable()
-        if self.path == Path(":memory:"):
-            with self._lock:
-                yield self._connection
-            return
-
-        connection = sqlite3.connect(str(self.path), timeout=5.0)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA busy_timeout = 5000")
+        self._register_reader()
+        connection = None
         try:
+            if self.path == Path(":memory:"):
+                with self._lock:
+                    yield self._connection
+                return
+
+            connection = sqlite3.connect(str(self.path), timeout=5.0)
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA busy_timeout = 5000")
             yield connection
         finally:
-            connection.close()
+            if connection is None:
+                self._unregister_reader()
+            else:
+                # A failed physical close leaves the handle possibly open: it is
+                # retained and tracked and its lease stays counted (Phase 10K.3)
+                # instead of being silently dropped.
+                self._close_independent_connection(connection)
 
-    def close(self) -> None:
-        with self._lock:
-            self._connection.close()
-        # Release the cross-process mutex handle so a later instance is not left
-        # contending with a kernel object this process no longer needs.
-        if self._process_lock is not None:
-            self._process_lock.close()
+    def close(self, timeout: float | None = None) -> None:
+        """Close the shared connection, waiting for active readers to drain first.
+
+        The reader gate remains closed through physical close. A timeout leaves
+        the connection untouched and reopens admission; a physical-close failure
+        leaves the gate closed and marks the handle uncertain.
+
+        Writer-coordination closure (Phase 10K.3): the whole close runs under the
+        exclusive maintenance lease, so it (a) blocks any *new* transaction
+        admission and (b) waits for the transactions already admitted to finish
+        before the physical close. Because the lease blocks admission until
+        ``_permanently_closed`` has been set and released, a transaction parked
+        before admission resumes only to revalidate the lifecycle state and is
+        refused -- it can never run on the closed connection. The lease keeps the
+        established lock order (coordinator admission -> cross-process mutex ->
+        ``_lock``): ``_drain_shared_readers`` still runs without ``_lock``.
+        """
+        with self._readers_lock:
+            if self._permanently_closed:
+                return
+        with self._writes.maintenance_lease():
+            self._drain_shared_readers(
+                SHARED_READER_DRAIN_TIMEOUT if timeout is None else timeout
+            )
+
+            with self._lock:
+                connection = self._connection
+                if connection is not None:
+                    self._shared_connection_broken = True
+                    try:
+                        connection.close()
+                    except BaseException:
+                        self._shared_connection_broken = True
+                        self._shared_connection_uncertain = True
+                        raise
+                with self._readers_lock:
+                    self._permanently_closed = True
+                    self._readers_draining = True
+                    self._readers_lock.notify_all()
+            # Release the cross-process mutex handle so a later instance is not
+            # left contending with a kernel object this process no longer needs.
+            if self._process_lock is not None:
+                self._process_lock.close()
 
     def __enter__(self) -> Database:
         return self
@@ -3628,3 +3980,5 @@ class Database:
 def peek_database_state(path: str | Path) -> DatabaseState:
     """Module-level convenience wrapper around :meth:`Database.peek_database_state`."""
     return Database.peek_database_state(path)
+class SharedReadersBusy(RuntimeError):
+    """Raised when a shared-connection close/replacement could not drain active readers."""
