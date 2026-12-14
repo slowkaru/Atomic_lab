@@ -111,7 +111,7 @@ def _replicate_live_wal(source, target) -> None:
 
 
 def _block_unlink(monkeypatch, blocked: Path, error: OSError) -> None:
-    """Make ``Path.unlink`` raise ``error`` for exactly one path."""
+    """Make identity-bound and ordinary unlink operations fail for one path."""
     real = Path.unlink
     blocked = Path(blocked)
 
@@ -121,10 +121,18 @@ def _block_unlink(monkeypatch, blocked: Path, error: OSError) -> None:
         return real(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "unlink", patched)
+    real_identity_unlink = backup_store._unlink_by_identity
+
+    def patched_identity(path, expected):
+        if Path(path) == blocked:
+            raise error
+        return real_identity_unlink(path, expected)
+
+    monkeypatch.setattr(backup_store, "_unlink_by_identity", patched_identity)
 
 
 def _persist_unlink(monkeypatch, blocked: Path) -> None:
-    """Make ``Path.unlink`` silently *not* delete one path (a lying delete)."""
+    """Make unlink silently *not* delete one path (a lying delete)."""
     real = Path.unlink
     blocked = Path(blocked)
 
@@ -134,24 +142,31 @@ def _persist_unlink(monkeypatch, blocked: Path) -> None:
         return real(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "unlink", patched)
+    real_identity_unlink = backup_store._unlink_by_identity
+
+    def patched_identity(path, expected):
+        if Path(path) == blocked:
+            return None
+        return real_identity_unlink(path, expected)
+
+    monkeypatch.setattr(backup_store, "_unlink_by_identity", patched_identity)
 
 
-def _plant_sidecars_after_snapshot(monkeypatch, target: Path) -> None:
-    """Leave stale target sidecars behind for the ALPHA-05 cleanup to find.
-
-    A healthy target's snapshot open normally folds the WAL back and removes the
-    sidecars; this wrapper re-creates stale ``-wal`` / ``-shm`` files *after* the
-    real snapshot runs, so the restore's required cleanup is genuinely exercised.
-    """
-    real = backup_store.create_rollback_snapshot
-
-    def wrapped(source_path, snapshot_path, *args, **kwargs):
-        result = real(source_path, snapshot_path, *args, **kwargs)
-        Path(f"{target}-wal").write_bytes(b"stale-wal")
-        Path(f"{target}-shm").write_bytes(b"stale-shm")
-        return result
-
-    monkeypatch.setattr(backup_store, "create_rollback_snapshot", wrapped)
+def _plant_owned_sidecars_before_restore(monkeypatch, target: Path) -> None:
+    """Provide pre-existing sidecars in the immutable ownership inventory."""
+    snapshot = target.with_name(f"{target.name}.test-recovery")
+    version = backup_store._schema_version_of(target)
+    backup_store.create_rollback_snapshot(target, snapshot)
+    backup_store._fsync_file(snapshot)
+    backup_store._verify_snapshot(snapshot, version)
+    Path(f"{target}-wal").write_bytes(b"stale-wal")
+    Path(f"{target}-shm").write_bytes(b"stale-shm")
+    recovery = RestoreRecovery(
+        snapshot=snapshot, verified=True, schema_version=version
+    )
+    monkeypatch.setattr(
+        backup_store, "_prepare_recovery", lambda *args, **kwargs: recovery
+    )
 
 
 def _fail_verify_after_publish(monkeypatch) -> dict:
@@ -381,7 +396,8 @@ def test_failure_after_replacement_reinstates_every_committed_wal_row(tmp_path, 
     assert _integrity(target) == "ok"
     # The original failure is kept as a diagnostic on the raised error.
     notes = " ".join(getattr(info.value, "__notes__", []))
-    assert "reinstated from a verified rollback snapshot" in notes
+    assert "contents were re-verified, but rollback was not accepted as repaired" in notes
+    assert "repair acceptance was withheld" in notes
 
 
 def test_recovery_snapshot_is_preserved_when_rollback_cannot_complete(tmp_path, monkeypatch):
@@ -497,7 +513,7 @@ def test_remove_required_sidecars_raises_when_a_deleted_sidecar_persists(tmp_pat
 def test_restore_removes_stale_sidecars_before_publishing(tmp_path, monkeypatch):
     target = _simple_database(tmp_path / "app.db", version=13, rows=("old",))
     backup = _simple_database(tmp_path / "backup.db", version=13, rows=("new",))
-    _plant_sidecars_after_snapshot(monkeypatch, target)
+    _plant_owned_sidecars_before_restore(monkeypatch, target)
 
     restore_backup_file(backup, target)
 
@@ -511,7 +527,7 @@ def test_restore_aborts_before_publishing_when_a_required_sidecar_remains(
 ):
     target = _simple_database(tmp_path / "app.db", version=13, rows=("old",))
     backup = _simple_database(tmp_path / "backup.db", version=13, rows=("new",))
-    _plant_sidecars_after_snapshot(monkeypatch, target)
+    _plant_owned_sidecars_before_restore(monkeypatch, target)
     _block_unlink(monkeypatch, Path(f"{target}-wal"), PermissionError(13, "Access is denied"))
 
     with pytest.raises(BackupError) as info:
@@ -530,7 +546,7 @@ def test_partial_sidecar_cleanup_keeps_the_previous_database_recoverable(
 ):
     target = _simple_database(tmp_path / "app.db", version=13, rows=("old-a", "old-b"))
     backup = _simple_database(tmp_path / "backup.db", version=13, rows=("new",))
-    _plant_sidecars_after_snapshot(monkeypatch, target)
+    _plant_owned_sidecars_before_restore(monkeypatch, target)
     # The first sidecar (-wal) deletes; the second (-shm) is blocked.
     _block_unlink(monkeypatch, Path(f"{target}-shm"), PermissionError(13, "Access is denied"))
 
@@ -546,7 +562,7 @@ def test_partial_sidecar_cleanup_keeps_the_previous_database_recoverable(
 def test_permission_error_on_cleanup_surfaces_as_a_restore_failure(tmp_path, monkeypatch):
     target = _simple_database(tmp_path / "app.db", version=13, rows=("old",))
     backup = _simple_database(tmp_path / "backup.db", version=13, rows=("new",))
-    _plant_sidecars_after_snapshot(monkeypatch, target)
+    _plant_owned_sidecars_before_restore(monkeypatch, target)
     _block_unlink(monkeypatch, Path(f"{target}-shm"), PermissionError(13, "Access is denied"))
 
     with pytest.raises(BackupError):
@@ -806,14 +822,15 @@ def test_remove_required_sidecars_removes_a_hot_journal(tmp_path):
 def test_restore_removes_a_stale_journal_before_publishing(tmp_path, monkeypatch):
     target = _simple_database(tmp_path / "app.db", version=13, rows=("old",))
     backup = _simple_database(tmp_path / "backup.db", version=13, rows=("new",))
-    real = backup_store.create_rollback_snapshot
-
-    def wrapped(source_path, snapshot_path, *args, **kwargs):
-        result = real(source_path, snapshot_path, *args, **kwargs)
-        Path(f"{target}-journal").write_bytes(b"stale-journal")
-        return result
-
-    monkeypatch.setattr(backup_store, "create_rollback_snapshot", wrapped)
+    snapshot = target.with_name(f"{target.name}.test-recovery")
+    backup_store.create_rollback_snapshot(target, snapshot)
+    backup_store._verify_snapshot(snapshot, 13)
+    journal = Path(f"{target}-journal")
+    journal.write_bytes(b"stale-journal")
+    recovery = RestoreRecovery(snapshot=snapshot, verified=True, schema_version=13)
+    monkeypatch.setattr(
+        backup_store, "_prepare_recovery", lambda *args, **kwargs: recovery
+    )
 
     restore_backup_file(backup, target)
 
@@ -1239,22 +1256,22 @@ def test_rollback_partial_sidecar_cleanup_reports_the_failing_sidecar(tmp_path, 
 
 
 def test_rollback_sidecar_diagnostics_are_attached_to_the_restore_error(tmp_path, monkeypatch):
-    """The original restore error is primary; the rollback sidecar OS error is a note."""
+    """The original error stays primary when rollback finds an unowned sidecar."""
     target = _simple_database(tmp_path / "app.db", version=13, rows=("old",))
     backup = _simple_database(tmp_path / "backup.db", version=13, rows=("new",))
     wal = Path(f"{target}-wal")
     _fail_verify_and_plant_sidecar(monkeypatch, target, "-wal", b"stale")
-    _block_unlink(monkeypatch, wal, PermissionError(13, "Access is denied"))
 
     with pytest.raises(BackupError) as info:
         restore_backup_file(backup, target)
 
     # The original restore failure is the primary error (not replaced).
     assert "simulated post-replacement verification failure" in str(info.value)
-    # The rollback sidecar OS diagnostic is attached as a note, with errno.
+    # The new sidecar is preserved because rollback cannot establish ownership.
+    assert wal.read_bytes() == b"stale"
     notes = " ".join(getattr(info.value, "__notes__", []))
-    assert "sidecar cleanup" in notes
-    assert "errno=13" in notes
+    assert "changed identity before cleanup" in notes
+    assert "rollback snapshot is preserved" in notes
 
 
 # =========================================================================== #
@@ -2755,3 +2772,617 @@ def test_group2x_recovery_aborts_before_destructive_restore(tmp_path, monkeypatc
     assert "rollback snapshot failed" in notes
     # The uninspectable candidate is retained, never discarded.
     assert list(tmp_path.glob("*.pre-restore-*"))
+
+
+@pytest.mark.parametrize(
+    "suffixes",
+    [("-wal",), ("-journal",), ("-wal", "-journal")],
+)
+def test_restore_preserves_orphan_sidecars_when_publication_fails(
+    tmp_path, monkeypatch, suffixes
+):
+    """Orphan WAL/journal files are backed up before cleanup, even without a main."""
+    target = tmp_path / "missing.db"
+    original = {}
+    for suffix in suffixes:
+        contents = f"recoverable{suffix}".encode()
+        Path(f"{target}{suffix}").write_bytes(contents)
+        original[suffix] = contents
+    backup = _simple_database(tmp_path / "backup.db", version=13, rows=("new",))
+
+    real_replace = os.replace
+
+    def fail_restore_publish(src, dst, *args, **kwargs):
+        if Path(dst) == target and ".restore-" in Path(src).name:
+            raise PermissionError(13, "restore publication blocked")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", fail_restore_publish)
+
+    with pytest.raises(BackupError, match="restore publication blocked"):
+        restore_backup_file(backup, target)
+
+    assert not target.exists()
+    for suffix, contents in original.items():
+        copies = list(tmp_path.glob(f"missing.db.recovery-*{suffix}"))
+        assert len(copies) == 1
+        assert copies[0].read_bytes() == contents
+    assert list(tmp_path.glob("missing.db.recovery-*.manifest.json"))
+
+
+def test_restore_cleanup_failure_keeps_original_error_and_orphan_recovery(
+    tmp_path, monkeypatch
+):
+    """A failed rollback cleanup never masks the restore error or deletes recovery."""
+    target = tmp_path / "missing.db"
+    wal = Path(f"{target}-wal")
+    journal = Path(f"{target}-journal")
+    wal.write_bytes(b"wal-recovery")
+    journal.write_bytes(b"journal-recovery")
+    backup = _simple_database(tmp_path / "backup.db", version=13, rows=("new",))
+    original_error = BackupError("primary post-publication verification failure")
+    real_verify = backup_store.verify_backup
+
+    def fail_post_publish(path, **kwargs):
+        if Path(path) == target:
+            raise original_error
+        return real_verify(path, **kwargs)
+
+    monkeypatch.setattr(backup_store, "verify_backup", fail_post_publish)
+    real_identity_unlink = backup_store._unlink_by_identity
+
+    def fail_target_cleanup(path, expected):
+        if Path(path) == target:
+            raise PermissionError(13, "rollback cleanup blocked")
+        return real_identity_unlink(path, expected)
+
+    monkeypatch.setattr(backup_store, "_unlink_by_identity", fail_target_cleanup)
+
+    with pytest.raises(BackupError) as info:
+        restore_backup_file(backup, target)
+
+    assert info.value is original_error
+    notes = " ".join(getattr(info.value, "__notes__", []))
+    assert "rollback cleanup" in notes
+    assert "rollback cleanup blocked" in notes
+    assert target.exists()  # cleanup failed closed; do not claim rollback succeeded
+    assert (
+        list(tmp_path.glob("missing.db.recovery-*-wal"))[0].read_bytes()
+        == b"wal-recovery"
+    )
+    assert (
+        list(tmp_path.glob("missing.db.recovery-*-journal"))[0].read_bytes()
+        == b"journal-recovery"
+    )
+
+
+def test_restore_never_deletes_an_externally_replaced_sidecar(tmp_path, monkeypatch):
+    """A sidecar replaced during snapshot preparation is not restore-owned."""
+    target = _simple_database(tmp_path / "app.db", version=13, rows=("old",))
+    backup = _simple_database(tmp_path / "backup.db", version=13, rows=("new",))
+    shm = Path(f"{target}-shm")
+    shm.write_bytes(b"initial-sidecar")
+    real_prepare = backup_store._prepare_recovery
+
+    def replace_sidecar_after_snapshot(*args, **kwargs):
+        recovery = real_prepare(*args, **kwargs)
+        replacement = tmp_path / "external-shm"
+        replacement.write_bytes(b"external-replacement")
+        os.replace(replacement, shm)
+        return recovery
+
+    monkeypatch.setattr(
+        backup_store, "_prepare_recovery", replace_sidecar_after_snapshot
+    )
+
+    with pytest.raises(BackupError, match="changed identity"):
+        restore_backup_file(backup, target)
+
+    assert _values(target, "SELECT label FROM items") == ["old"]
+    assert shm.read_bytes() == b"external-replacement"
+    assert list(tmp_path.glob("app.db.pre-restore-*"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows handle-bound deletion")
+def test_restore_preserves_sidecar_replaced_at_handle_deletion_boundary(
+    tmp_path, monkeypatch
+):
+    """Deletion is bound to the checked handle, not a replacement at the path."""
+    target = _simple_database(tmp_path / "app.db", version=13, rows=("old",))
+    backup = _simple_database(tmp_path / "backup.db", version=13, rows=("new",))
+    _plant_owned_sidecars_before_restore(monkeypatch, target)
+    wal = Path(f"{target}-wal")
+    displaced = tmp_path / "displaced-wal"
+    real_mark_for_delete = backup_store._mark_handle_for_delete
+    replaced = False
+
+    def replace_before_handle_delete(handle):
+        nonlocal replaced
+        if not replaced:
+            os.rename(wal, displaced)
+            wal.write_bytes(b"external-replacement")
+            replaced = True
+        return real_mark_for_delete(handle)
+
+    monkeypatch.setattr(
+        backup_store, "_mark_handle_for_delete", replace_before_handle_delete
+    )
+
+    with pytest.raises(BackupError, match="still present"):
+        restore_backup_file(backup, target)
+
+    assert wal.read_bytes() == b"external-replacement"
+    assert not displaced.exists()
+    assert _values(target, "SELECT label FROM items") == ["old"]
+    assert list(tmp_path.glob("app.db.test-recovery"))
+
+
+def test_post_publish_failure_does_not_adopt_external_sidecar_ownership(
+    tmp_path, monkeypatch
+):
+    live = tmp_path / "live.db"
+    connection = _open_wal_database(live)
+    target = tmp_path / "target.db"
+    try:
+        _replicate_live_wal(live, target)
+    finally:
+        connection.close()
+    backup = _simple_database(tmp_path / "backup.db", version=13, rows=("new",))
+    wal = Path(f"{target}-wal")
+    external_wal = b"external post-publication WAL"
+    original_error = BackupError("injected post-publication verification failure")
+    real_verify = backup_store.verify_backup
+
+    def fail_after_publication(path, **kwargs):
+        if Path(path) == target:
+            assert not wal.exists()
+            wal.write_bytes(external_wal)
+            raise original_error
+        return real_verify(path, **kwargs)
+
+    monkeypatch.setattr(backup_store, "verify_backup", fail_after_publication)
+
+    with pytest.raises(BackupError) as info:
+        restore_backup_file(backup, target)
+
+    assert info.value is original_error
+    assert wal.read_bytes() == external_wal
+    snapshots = list(tmp_path.glob("target.db.pre-restore-*"))
+    assert len(snapshots) == 1
+    assert set(_values(snapshots[0], "SELECT body FROM notes")) == {
+        "flushed",
+        "wal-only-1",
+        "wal-only-2",
+    }
+    notes = " ".join(getattr(info.value, "__notes__", []))
+    assert "could not be reinstated" in notes
+    assert str(snapshots[0]) in notes
+
+
+def test_rollback_staging_replacement_after_verification_is_not_repaired(
+    tmp_path, monkeypatch
+):
+    target = _simple_database(tmp_path / "app.db", version=13, rows=("old",))
+    snapshot = tmp_path / "rollback.db"
+    backup_store.create_rollback_snapshot(target, snapshot)
+    foreign = _simple_database(
+        tmp_path / "foreign.db", version=13, rows=("external-stage",)
+    )
+    real_verify = backup_store._verify_snapshot
+    replaced = False
+
+    def replace_staging_after_verification(path, *args, **kwargs):
+        nonlocal replaced
+        result = real_verify(path, *args, **kwargs)
+        if ".rollback-" in Path(path).name and not replaced:
+            os.replace(foreign, path)
+            replaced = True
+        return result
+
+    monkeypatch.setattr(
+        backup_store, "_verify_snapshot", replace_staging_after_verification
+    )
+    recovery = RestoreRecovery(snapshot=snapshot, verified=True, schema_version=13)
+
+    outcome = backup_store._restore_previous_target(target, recovery)
+
+    assert replaced
+    assert outcome.attempted is True
+    assert outcome.repaired is False
+    assert snapshot.exists()
+    assert _values(target, "SELECT label FROM items") == ["old"]
+    staging_files = list(tmp_path.glob("app.db.rollback-*"))
+    assert len(staging_files) == 1
+    assert _values(staging_files[0], "SELECT label FROM items") == ["external-stage"]
+    assert any("identity changed after verification" in note for note in outcome.diagnostics)
+
+
+def test_rollback_does_not_report_replaced_published_target_as_repaired(
+    tmp_path, monkeypatch
+):
+    target = _simple_database(tmp_path / "app.db", version=13, rows=("old",))
+    snapshot = tmp_path / "rollback.db"
+    backup_store.create_rollback_snapshot(target, snapshot)
+    foreign = _simple_database(
+        tmp_path / "foreign.db", version=13, rows=("external-target",)
+    )
+    real_replace = os.replace
+
+    def replace_target_after_publication(src, dst):
+        result = real_replace(src, dst)
+        if Path(dst) == target and ".rollback-" in Path(src).name:
+            real_replace(foreign, dst)
+        return result
+
+    monkeypatch.setattr(os, "replace", replace_target_after_publication)
+    recovery = RestoreRecovery(snapshot=snapshot, verified=True, schema_version=13)
+
+    outcome = backup_store._restore_previous_target(target, recovery)
+
+    assert outcome.attempted is True
+    assert outcome.repaired is False
+    assert snapshot.exists()
+    assert _values(target, "SELECT label FROM items") == ["external-target"]
+    assert any("does not match the verified staging database" in note for note in outcome.diagnostics)
+
+
+def _partial_rollback_copy_failure(source, destination):
+    if isinstance(destination, int):
+        os.write(destination, b"partial rollback copy")
+    else:
+        with open(destination, "wb") as stream:
+            stream.write(b"partial rollback copy")
+    raise OSError(5, "injected partial copyfile failure")
+
+
+def test_rollback_partial_copy_failure_cleans_only_its_exclusive_staging_file(
+    tmp_path, monkeypatch
+):
+    target = _simple_database(tmp_path / "app.db", version=13, rows=("old",))
+    snapshot = tmp_path / "rollback.db"
+    backup_store.create_rollback_snapshot(target, snapshot)
+
+    if os.name == "nt":
+        monkeypatch.setattr(backup_store, "copyfile", _partial_rollback_copy_failure)
+    else:
+        monkeypatch.setattr(
+            backup_store,
+            "_copy_file_to_open_descriptor",
+            _partial_rollback_copy_failure,
+        )
+    recovery = RestoreRecovery(snapshot=snapshot, verified=True, schema_version=13)
+
+    outcome = backup_store._restore_previous_target(target, recovery)
+
+    assert outcome.attempted is True
+    assert outcome.repaired is False
+    assert snapshot.exists()
+    assert _values(target, "SELECT label FROM items") == ["old"]
+    staging_files = list(tmp_path.glob("app.db.rollback-*"))
+    if os.name == "nt":
+        assert not staging_files
+    else:
+        assert len(staging_files) == 1
+        assert any(
+            "identity-bound deletion is unavailable" in note
+            for note in outcome.diagnostics
+        )
+    assert any("injected partial copyfile failure" in note for note in outcome.diagnostics)
+
+
+def test_rollback_partial_copy_preserves_externally_replaced_staging_file(
+    tmp_path, monkeypatch
+):
+    target = _simple_database(tmp_path / "app.db", version=13, rows=("old",))
+    snapshot = tmp_path / "rollback.db"
+    backup_store.create_rollback_snapshot(target, snapshot)
+    foreign = _simple_database(
+        tmp_path / "foreign.db", version=13, rows=("external-stage",)
+    )
+    real_cleanup = backup_store._cleanup_owned_file
+    replaced = False
+
+    def replace_before_cleanup(path, expected):
+        nonlocal replaced
+        if ".rollback-" in Path(path).name and not replaced:
+            os.replace(foreign, path)
+            replaced = True
+        return real_cleanup(path, expected)
+
+    if os.name == "nt":
+        monkeypatch.setattr(backup_store, "copyfile", _partial_rollback_copy_failure)
+    else:
+        monkeypatch.setattr(
+            backup_store,
+            "_copy_file_to_open_descriptor",
+            _partial_rollback_copy_failure,
+        )
+    monkeypatch.setattr(backup_store, "_cleanup_owned_file", replace_before_cleanup)
+    recovery = RestoreRecovery(snapshot=snapshot, verified=True, schema_version=13)
+
+    outcome = backup_store._restore_previous_target(target, recovery)
+
+    assert replaced
+    assert outcome.attempted is True
+    assert outcome.repaired is False
+    assert snapshot.exists()
+    assert _values(target, "SELECT label FROM items") == ["old"]
+    staging_files = list(tmp_path.glob("app.db.rollback-*"))
+    assert len(staging_files) == 1
+    assert _values(staging_files[0], "SELECT label FROM items") == ["external-stage"]
+    assert any("injected partial copyfile failure" in note for note in outcome.diagnostics)
+    assert any("identity changed or ownership" in note for note in outcome.diagnostics)
+
+
+def test_sidecar_disposition_is_recorded_before_external_replacement_check(
+    tmp_path, monkeypatch
+):
+    live = tmp_path / "live.db"
+    connection = _open_wal_database(live)
+    target = tmp_path / "target.db"
+    _replicate_live_wal(live, target)
+    snapshot = tmp_path / "target.db.pre-restore-m1"
+    backup_store.create_rollback_snapshot(live, snapshot)
+    connection.close()
+    backup = _simple_database(tmp_path / "backup.db", version=13, rows=("new",))
+    wal = Path(f"{target}-wal")
+    displaced = tmp_path / "displaced-original-wal"
+    external_wal = b"external WAL replacement"
+    recovery = RestoreRecovery(snapshot=snapshot, verified=True, schema_version=13)
+
+    def prepare_with_verified_snapshot(target_path, token, required_schema=None):
+        assert Path(target_path) == target
+        assert wal.exists()
+        return recovery
+
+    monkeypatch.setattr(
+        backup_store, "_prepare_recovery", prepare_with_verified_snapshot
+    )
+    real_mark_for_delete = backup_store._mark_handle_for_delete
+    replaced = False
+
+    def replace_at_disposition(handle):
+        nonlocal replaced
+        if not replaced:
+            os.rename(wal, displaced)
+            wal.write_bytes(external_wal)
+            replaced = True
+        return real_mark_for_delete(handle)
+
+    monkeypatch.setattr(backup_store, "_mark_handle_for_delete", replace_at_disposition)
+
+    with pytest.raises(BackupError) as info:
+        restore_backup_file(backup, target)
+
+    assert replaced
+    assert wal.read_bytes() == external_wal
+    assert not displaced.exists()
+    snapshots = list(tmp_path.glob("target.db.pre-restore-*"))
+    assert len(snapshots) == 1
+    assert set(_values(snapshots[0], "SELECT body FROM notes")) == {
+        "flushed",
+        "wal-only-1",
+        "wal-only-2",
+    }
+    notes = " ".join(getattr(info.value, "__notes__", []))
+    assert "could not be reinstated" in notes
+    assert str(snapshots[0]) in notes
+
+
+def _genuine_wal_for_snapshot(snapshot: Path) -> bytes:
+    """Create a committed, uncheckpointed WAL against a copy of a snapshot."""
+    template = snapshot.with_name(f"{snapshot.name}.external-wal-template")
+    copyfile(snapshot, template)
+    connection = sqlite3.connect(str(template))
+    try:
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("PRAGMA wal_autocheckpoint = 0")
+        connection.execute(
+            "INSERT INTO items(label) VALUES ('external-wal-commit')"
+        )
+        connection.commit()
+        return Path(f"{template}-wal").read_bytes()
+    finally:
+        connection.close()
+
+
+def test_restore_does_not_adopt_genuine_wal_created_after_snapshot(
+    tmp_path, monkeypatch
+):
+    target = _simple_database(tmp_path / "app.db", version=13, rows=("old",))
+    backup = _simple_database(tmp_path / "backup.db", version=13, rows=("new",))
+    wal = Path(f"{target}-wal")
+    assert not wal.exists()
+    real_prepare = backup_store._prepare_recovery
+    recovery_holder = []
+    writer_holder = []
+    rollback_calls = []
+    real_rollback = backup_store._restore_previous_target
+
+    def prepare_then_create_external_wal(*args, **kwargs):
+        recovery = real_prepare(*args, **kwargs)
+        recovery_holder.append(recovery)
+        writer = sqlite3.connect(str(target))
+        writer.execute("PRAGMA journal_mode = WAL")
+        writer.execute("PRAGMA wal_autocheckpoint = 0")
+        writer.execute(
+            "INSERT INTO items(label) VALUES ('external-wal-commit')"
+        )
+        writer.commit()
+        writer_holder.append(writer)
+        return recovery
+
+    def record_rollback(*args, **kwargs):
+        rollback_calls.append(True)
+        return real_rollback(*args, **kwargs)
+
+    monkeypatch.setattr(
+        backup_store, "_prepare_recovery", prepare_then_create_external_wal
+    )
+    monkeypatch.setattr(backup_store, "_restore_previous_target", record_rollback)
+
+    with pytest.raises(BackupError, match="unowned sidecar") as info:
+        restore_backup_file(backup, target)
+
+    assert recovery_holder[0].verified is True
+    snapshot = recovery_holder[0].snapshot
+    assert snapshot is not None and snapshot.exists()
+    assert not rollback_calls
+    assert wal.exists()
+    assert _values(snapshot, "SELECT label FROM items") == ["old"]
+    assert _values(target, "SELECT label FROM items") == [
+        "old",
+        "external-wal-commit",
+    ]
+    assert "previous database was not modified" in " ".join(
+        getattr(info.value, "__notes__", [])
+    )
+    writer_holder[0].close()
+
+
+def test_rollback_rejects_genuine_wal_at_publication_boundary(
+    tmp_path, monkeypatch
+):
+    target = _simple_database(tmp_path / "app.db", version=13, rows=("old",))
+    backup = _simple_database(tmp_path / "backup.db", version=13, rows=("new",))
+    original_error = BackupError("injected post-publication verification failure")
+    real_prepare = backup_store._prepare_recovery
+    recovery_holder = []
+    wal_holder = []
+    real_verify = backup_store.verify_backup
+    real_rollback = backup_store._restore_previous_target
+    real_replace = os.replace
+    wal = Path(f"{target}-wal")
+    injected = False
+    rollback_outcomes = []
+
+    def prepare_with_genuine_wal(*args, **kwargs):
+        recovery = real_prepare(*args, **kwargs)
+        recovery_holder.append(recovery)
+        assert recovery.snapshot is not None
+        wal_holder.append(_genuine_wal_for_snapshot(recovery.snapshot))
+        return recovery
+
+    def fail_restored_target(path, **kwargs):
+        if Path(path) == target:
+            raise original_error
+        return real_verify(path, **kwargs)
+
+    def record_rollback_outcome(*args, **kwargs):
+        outcome = real_rollback(*args, **kwargs)
+        rollback_outcomes.append(outcome)
+        return outcome
+
+    def create_wal_before_rollback_publication(source, destination):
+        nonlocal injected
+        if (
+            Path(destination) == target
+            and ".rollback-" in Path(source).name
+        ):
+            assert not wal.exists()
+            wal.write_bytes(wal_holder[0])
+            injected = True
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(backup_store, "_prepare_recovery", prepare_with_genuine_wal)
+    monkeypatch.setattr(backup_store, "verify_backup", fail_restored_target)
+    monkeypatch.setattr(
+        backup_store, "_restore_previous_target", record_rollback_outcome
+    )
+    monkeypatch.setattr(os, "replace", create_wal_before_rollback_publication)
+
+    with pytest.raises(BackupError) as info:
+        restore_backup_file(backup, target)
+
+    assert info.value is original_error
+    assert injected
+    assert len(rollback_outcomes) == 1
+    assert rollback_outcomes[0].repaired is False
+    assert any(
+        "unresolved sidecar state" in note
+        for note in rollback_outcomes[0].diagnostics
+    )
+    assert wal.exists()
+    recovery = recovery_holder[0]
+    assert recovery.snapshot is not None and recovery.snapshot.exists()
+    assert _values(recovery.snapshot, "SELECT label FROM items") == ["old"]
+    notes = " ".join(getattr(info.value, "__notes__", []))
+    assert "unresolved sidecar state" in notes
+    assert "could not be reinstated" in notes
+    assert str(recovery.snapshot) in notes
+    connection = sqlite3.connect(str(target))
+    try:
+        assert [
+            row[0]
+            for row in connection.execute("SELECT label FROM items").fetchall()
+        ] == ["old", "external-wal-commit"]
+        assert wal.exists()
+    finally:
+        connection.close()
+
+
+def test_rollback_withholds_repaired_claim_after_final_sidecar_check(
+    tmp_path, monkeypatch
+):
+    target = _simple_database(tmp_path / "app.db", version=13, rows=("old",))
+    backup = _simple_database(tmp_path / "backup.db", version=13, rows=("new",))
+    original_error = BackupError("injected post-publication verification failure")
+    recovery_holder = []
+    writer_holder = []
+    real_prepare = backup_store._prepare_recovery
+    real_verify = backup_store.verify_backup
+    real_assert_sidecars_absent = backup_store._assert_sidecars_absent
+    injected = False
+
+    def remember_recovery(*args, **kwargs):
+        recovery = real_prepare(*args, **kwargs)
+        recovery_holder.append(recovery)
+        return recovery
+
+    def fail_restored_target(path, **kwargs):
+        if Path(path) == target:
+            raise original_error
+        return real_verify(path, **kwargs)
+
+    def add_genuine_wal_after_final_check(path, *, stage):
+        nonlocal injected
+        result = real_assert_sidecars_absent(path, stage=stage)
+        if stage == "after rollback verification and before acceptance":
+            assert not Path(f"{target}-wal").exists()
+            writer = sqlite3.connect(str(target))
+            writer.execute("PRAGMA journal_mode = WAL")
+            writer.execute("PRAGMA wal_autocheckpoint = 0")
+            writer.execute(
+                "INSERT INTO items(label) VALUES ('late-external-wal-commit')"
+            )
+            writer.commit()
+            writer_holder.append(writer)
+            injected = True
+        return result
+
+    monkeypatch.setattr(backup_store, "_prepare_recovery", remember_recovery)
+    monkeypatch.setattr(backup_store, "verify_backup", fail_restored_target)
+    monkeypatch.setattr(
+        backup_store, "_assert_sidecars_absent", add_genuine_wal_after_final_check
+    )
+
+    with pytest.raises(BackupError) as info:
+        restore_backup_file(backup, target)
+
+    assert info.value is original_error
+    assert injected
+    recovery = recovery_holder[0]
+    assert recovery.verified is True
+    assert recovery.snapshot is not None and recovery.snapshot.exists()
+    assert _values(recovery.snapshot, "SELECT label FROM items") == ["old"]
+    wal = Path(f"{target}-wal")
+    assert wal.exists()
+    assert _values(target, "SELECT label FROM items") == [
+        "old",
+        "late-external-wal-commit",
+    ]
+    notes = " ".join(getattr(info.value, "__notes__", []))
+    assert "repair acceptance was withheld" in notes
+    assert "rollback was not accepted as repaired" in notes
+    assert str(recovery.snapshot) in notes
+    writer_holder[0].close()

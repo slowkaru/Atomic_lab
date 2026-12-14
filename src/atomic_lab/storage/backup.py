@@ -27,7 +27,8 @@ import ctypes
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from shutil import copyfile, disk_usage
+from shutil import copyfile, copyfileobj, disk_usage
+from types import MappingProxyType
 from typing import Iterable, Mapping, Sequence
 
 from atomic_lab.config import (
@@ -229,6 +230,256 @@ def _snapshot_sidecars(path: Path) -> tuple[Path, Path, Path]:
         Path(f"{path}-journal"),
         Path(f"{path}-shm"),
     )
+
+
+@dataclass(frozen=True)
+class _FileIdentity:
+    device: int
+    inode: int
+    size: int
+    modified_ns: int
+
+
+class _IdentityDeletionError(BackupError):
+    def __init__(self, message: str, *, disposition_succeeded: bool) -> None:
+        super().__init__(message)
+        self.disposition_succeeded = disposition_succeeded
+
+
+def _same_file_object(left: _FileIdentity, right: _FileIdentity) -> bool:
+    return left.device == right.device and left.inode == right.inode
+
+
+def _identity_from_stat(info: os.stat_result) -> _FileIdentity:
+    return _FileIdentity(
+        device=info.st_dev,
+        inode=info.st_ino,
+        size=info.st_size,
+        modified_ns=info.st_mtime_ns,
+    )
+
+
+def _copy_file_to_open_descriptor(source: Path, descriptor: int) -> None:
+    """Copy to the exclusively created file object without resolving its path again."""
+    duplicate: int | None = os.dup(descriptor)
+    try:
+        with open(source, "rb") as source_file:
+            with os.fdopen(duplicate, "wb") as destination_file:
+                duplicate = None
+                copyfileobj(source_file, destination_file)
+    finally:
+        if duplicate is not None:
+            os.close(duplicate)
+
+
+def _file_identity(path: Path) -> _FileIdentity | None:
+    """Return a filesystem identity, or ``None`` only for a confirmed absence."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise BackupError(
+            f"cannot inspect file identity for {path}: {_os_error_detail(exc)}"
+        ) from exc
+    return _identity_from_stat(info)
+
+
+def _capture_sidecar_identities(path: Path) -> dict[Path, _FileIdentity]:
+    identities: dict[Path, _FileIdentity] = {}
+    for sidecar in _snapshot_sidecars(path):
+        identity = _file_identity(sidecar)
+        if identity is not None:
+            identities[sidecar] = identity
+    return identities
+
+
+def _cleanup_sidecar_identities(
+    path: Path, initial: Mapping[Path, _FileIdentity]
+) -> Mapping[Path, _FileIdentity]:
+    """Validate the immutable initial inventory without adopting new sidecars.
+
+    SQLite may rewrite ``-shm`` in place while opening a database, so its
+    filesystem object must remain the same even when its size or timestamp moves.
+    A file absent from the initial inventory is never owned merely because it
+    appeared during snapshot preparation.
+    """
+    current = _capture_sidecar_identities(path)
+    for sidecar, identity in current.items():
+        if sidecar not in initial:
+            raise BackupError(
+                f"unowned sidecar {sidecar} appeared during restore preparation; "
+                "refusing to remove it"
+            )
+        original = initial[sidecar]
+        same = (
+            _same_file_object(original, identity)
+            if sidecar.name.endswith("-shm")
+            else identity == original
+        )
+        if not same:
+            raise BackupError(
+                f"sidecar {sidecar} changed identity during restore preparation; "
+                "refusing to remove it"
+            )
+    return initial
+
+
+def _assert_sidecars_absent(path: Path, *, stage: str) -> None:
+    """Fail closed if any SQLite sidecar exists at a restore boundary."""
+    for sidecar in _snapshot_sidecars(path):
+        if _file_identity(sidecar) is not None:
+            raise BackupError(
+                f"unowned sidecar {sidecar} appeared {stage}; refusing to "
+                "continue with an inconsistent database state"
+            )
+
+
+def _mark_handle_for_delete(handle) -> None:
+    """Mark the exact Windows file object held by ``handle`` for deletion."""
+    from ctypes import wintypes
+
+    class FileDispositionInfo(ctypes.Structure):
+        _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    set_information = kernel32.SetFileInformationByHandle
+    set_information.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    set_information.restype = wintypes.BOOL
+    disposition = FileDispositionInfo(True)
+    if not set_information(
+        handle, 4, ctypes.byref(disposition), ctypes.sizeof(disposition)
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _unlink_by_identity(path: Path, expected: _FileIdentity) -> bool:
+    """Delete only the file object whose identity was established by the caller.
+
+    Windows deletion is bound to an open handle, so replacing the directory entry
+    after the identity check cannot redirect deletion to the replacement. Other
+    platforms lack a portable identity-bound delete primitive; there we fail
+    closed and leave the file for recovery rather than falling back to unlink.
+    """
+    if os.name != "nt":
+        raise BackupError(
+            f"identity-bound deletion is unavailable for {path}; preserving it"
+        )
+
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    create_file.restype = wintypes.HANDLE
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+
+    handle = create_file(
+        str(path),
+        # GENERIC_READ | DELETE | FILE_READ_ATTRIBUTES
+        0x80000000 | 0x00010000 | 0x00000080,
+        0x00000001 | 0x00000002 | 0x00000004,  # share read/write/delete
+        None,
+        3,  # OPEN_EXISTING
+        0x00200000,  # FILE_FLAG_OPEN_REPARSE_POINT
+        None,
+    )
+    if handle in (None, wintypes.HANDLE(-1).value):
+        error = ctypes.get_last_error()
+        if error in (2, 3):  # FILE_NOT_FOUND / PATH_NOT_FOUND
+            return False
+        raise ctypes.WinError(error)
+
+    descriptor: int | None = None
+    failure: BaseException | None = None
+    disposition_succeeded = False
+    try:
+        descriptor = msvcrt.open_osfhandle(
+            handle, os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        )
+        handle = None  # The descriptor now owns the native handle.
+        stat = os.fstat(descriptor)
+        actual = _FileIdentity(
+            device=stat.st_dev,
+            inode=stat.st_ino,
+            size=stat.st_size,
+            modified_ns=stat.st_mtime_ns,
+        )
+        if actual != expected:
+            raise BackupError(
+                f"file {path} changed identity before deletion; preserving it"
+            )
+        _mark_handle_for_delete(msvcrt.get_osfhandle(descriptor))
+        disposition_succeeded = True
+    except BaseException as exc:
+        failure = exc
+    if descriptor is not None:
+        try:
+            os.close(descriptor)
+        except OSError as exc:
+            if failure is None:
+                failure = exc
+    elif handle not in (None, wintypes.HANDLE(-1).value):
+        closed = bool(close_handle(handle))
+        if not closed and failure is None:
+            failure = ctypes.WinError(ctypes.get_last_error())
+    if failure is not None:
+        if disposition_succeeded:
+            raise _IdentityDeletionError(
+                f"file {path} was marked for deletion but its handle did not close "
+                f"cleanly: {failure}",
+                disposition_succeeded=True,
+            ) from failure
+        raise failure
+    return disposition_succeeded
+
+
+def _cleanup_owned_file(
+    path: Path, expected: _FileIdentity | None
+) -> str | None:
+    """Remove a file only while its observed identity still matches ownership."""
+    try:
+        current = _file_identity(path)
+    except BackupError as exc:
+        return f"{path} could not be inspected for cleanup: {exc}"
+    if current is None:
+        return None
+    if expected is None or current != expected:
+        return (
+            f"{path} was not removed because its identity changed or ownership "
+            "could not be established"
+        )
+    try:
+        _unlink_by_identity(path, expected)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"{path} could not be removed: {_os_error_detail(exc)}"
+    except BackupError as exc:
+        return f"{path} could not be removed: {exc}"
+    try:
+        remaining = _file_identity(path)
+    except BackupError as exc:
+        return f"{path} could not be inspected after cleanup: {exc}"
+    if remaining is not None:
+        return f"{path} is still present after a removal attempt"
+    return None
 
 
 def _discard_snapshot(path: Path) -> None:
@@ -2167,7 +2418,12 @@ def _prepare_recovery(
     return RestoreRecovery(snapshot=rollback, verified=True, schema_version=target_version)
 
 
-def _remove_required_sidecars(target_path: Path, *, removed: list[Path]) -> None:
+def _remove_required_sidecars(
+    target_path: Path,
+    *,
+    removed: list[Path],
+    expected_identities: Mapping[Path, _FileIdentity] | None = None,
+) -> None:
     """Delete the target's stale ``-wal`` / ``-journal`` / ``-shm`` sidecars, fail-closed.
 
     Each sidecar that exists must be gone before a restored database may be
@@ -2185,22 +2441,82 @@ def _remove_required_sidecars(target_path: Path, *, removed: list[Path]) -> None
     caller can tell whether the previous target was altered.
     """
     for sidecar in _snapshot_sidecars(target_path):
-        if _confirmed_absent(sidecar):
+        identity = _file_identity(sidecar)
+        if identity is None:
             continue
+        expected = (
+            identity
+            if expected_identities is None
+            else expected_identities.get(sidecar)
+        )
+        if (
+            expected is not None
+            and sidecar.name.endswith("-shm")
+            and _same_file_object(identity, expected)
+        ):
+            # SQLite may update the existing shared-memory object in place.
+            # Bind deletion to its current metadata while retaining the original
+            # inventory's file-object ownership.
+            expected = identity
+        identity_matches = expected is not None and (
+            identity == expected
+            or (
+                sidecar.name.endswith("-shm")
+                and _same_file_object(identity, expected)
+            )
+        )
+        if not identity_matches:
+            raise BackupError(
+                f"sidecar {sidecar} changed identity before cleanup; "
+                "refusing to remove it"
+            )
+        observed = _file_identity(sidecar)
+        if observed is None or not (
+            observed == expected
+            or (
+                sidecar.name.endswith("-shm")
+                and expected is not None
+                and _same_file_object(observed, expected)
+            )
+        ):
+            raise BackupError(
+                f"sidecar {sidecar} changed identity during cleanup; "
+                "refusing to remove it"
+            )
+        disposition_succeeded = False
         try:
-            Path(sidecar).unlink()
+            disposition_succeeded = _unlink_by_identity(sidecar, expected)
         except FileNotFoundError:
-            continue
+            pass
         except OSError as exc:
             raise BackupError(
                 _describe_os_error("sidecar cleanup", sidecar, exc)
             ) from exc
-        if not _confirmed_absent(sidecar):
+        except _IdentityDeletionError as exc:
+            if exc.disposition_succeeded:
+                removed.append(sidecar)
+            raise BackupError(
+                f"rollback sidecar cleanup failed for {sidecar}: {exc}"
+            ) from exc
+        except BackupError as exc:
+            raise BackupError(
+                f"rollback sidecar cleanup refused for {sidecar}: {exc}"
+            ) from exc
+        if disposition_succeeded:
+            removed.append(sidecar)
+        if _file_identity(sidecar) is not None:
             raise BackupError(
                 f"required sidecar {sidecar} is still present after a removal "
                 "attempt; refusing to publish the restored database"
             )
-        removed.append(sidecar)
+        if not disposition_succeeded:
+            removed.append(sidecar)
+    for sidecar in _snapshot_sidecars(target_path):
+        if _file_identity(sidecar) is not None:
+            raise BackupError(
+                f"required sidecar {sidecar} appeared during cleanup; "
+                "refusing to publish the restored database"
+            )
 
 
 def _os_error_detail(exc: OSError) -> str:
@@ -2243,6 +2559,9 @@ def _restore_previous_target(
     target_path: Path,
     recovery: RestoreRecovery | None,
     required_schema: RequiredSchema | None = None,
+    *,
+    expected_target_identity: _FileIdentity | None = None,
+    sidecar_identities: Mapping[Path, _FileIdentity] | None = None,
 ) -> RollbackOutcome:
     """Reinstate the previous target from its verified snapshot; never consume it.
 
@@ -2255,17 +2574,20 @@ def _restore_previous_target(
        *before* anything is published;
     3. strictly remove the target's stale ``-wal`` / ``-journal`` / ``-shm``
        sidecars (a leftover would be replayed into a reinstated file on open);
-    4. publish the staging copy with :func:`os.replace`;
-    5. verify the published target against the complete ``required_schema``.
+    4. re-check that no sidecar appeared immediately before publication;
+    5. publish the staging copy with :func:`os.replace`, then check again;
+    6. verify the published target and sidecar-free state before acceptance.
 
-    Only if every step succeeds is ``repaired`` true. The original snapshot is
-    never deleted here - the caller discards it once ``repaired`` is reported - so
-    a publication that succeeds but whose post-publication verification fails
-    still leaves the verified snapshot intact for another attempt. Every failure
-    is returned as an ordered diagnostic naming the operation, the path and the
-    OS error (with ``errno`` / ``WinError`` where available). A raw recovery set
-    (``verified is False``) is never used: a rollback from raw copies is not a
-    guarantee.
+    The published database is re-verified, but this function cannot hold an
+    operating-system lock on the sidecar namespace against arbitrary filesystem
+    writers. Therefore it never reports ``repaired=True``: the caller must retain
+    the verified snapshot rather than treating path scans as an atomic exclusion
+    guarantee. A raw recovery set (``verified is False``) is never used: a
+    rollback from raw copies is not a guarantee. Every failure or withheld
+    acceptance is returned as an ordered diagnostic naming the operation, the
+    path and the OS error (with ``errno`` / ``WinError`` where available).
+    The production caller holds the maintenance lease and cross-process mutex
+    across this sequence, which excludes cooperating application writers only.
     """
     if recovery is None or not recovery.verified or recovery.snapshot is None:
         return RollbackOutcome()
@@ -2282,44 +2604,205 @@ def _restore_previous_target(
         )
     diagnostics: list[str] = []
     staging = target_path.with_name(f"{target_path.name}.rollback-{uuid.uuid4().hex}")
+    staging_identity: _FileIdentity | None = None
+    staging_created = False
+    staging_descriptor: int | None = None
+
+    def target_identity_problem() -> str | None:
+        if expected_target_identity is None:
+            return None
+        try:
+            current = _file_identity(target_path)
+        except BackupError as exc:
+            return f"rollback cannot inspect the current target identity: {exc}"
+        if current != expected_target_identity:
+            return (
+                f"rollback refused to replace {target_path}: its identity changed "
+                "after this restore began"
+            )
+        return None
+
+    problem = target_identity_problem()
+    if problem is not None:
+        return RollbackOutcome(
+            attempted=True, snapshot=snapshot, diagnostics=(problem,)
+        )
     try:
-        copyfile(snapshot, staging)
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+        try:
+            staging_descriptor = os.open(staging, flags, 0o600)
+        except FileExistsError as exc:
+            raise BackupError(
+                f"rollback staging path already exists; refusing to overwrite {staging}"
+            ) from exc
+        staging_created = True
+        staging_identity = _identity_from_stat(os.fstat(staging_descriptor))
+        created_identity = staging_identity
+        try:
+            if os.name == "nt":
+                # The open CRT handle denies delete-sharing while copyfile opens
+                # the path, preventing a Windows pathname swap during the copy.
+                copyfile(snapshot, staging)
+            else:
+                _copy_file_to_open_descriptor(snapshot, staging_descriptor)
+        except OSError:
+            try:
+                copied_identity = _identity_from_stat(os.fstat(staging_descriptor))
+                staging_identity = (
+                    copied_identity
+                    if _same_file_object(created_identity, copied_identity)
+                    else None
+                )
+            except OSError:
+                staging_identity = None
+            raise
+        copied_identity = _identity_from_stat(os.fstat(staging_descriptor))
+        if not _same_file_object(created_identity, copied_identity):
+            raise BackupError(
+                f"rollback staging object changed while copying {staging}"
+            )
+        staging_identity = copied_identity
+        if _file_identity(staging) != staging_identity:
+            raise BackupError(
+                f"rollback staging path no longer names its exclusively created "
+                f"file: {staging}"
+            )
         _fsync_file(staging)
+        staging_identity = _identity_from_stat(os.fstat(staging_descriptor))
+        if _file_identity(staging) != staging_identity:
+            raise BackupError(
+                f"rollback staging path changed before verification: {staging}"
+            )
+        descriptor = staging_descriptor
+        staging_descriptor = None
+        os.close(descriptor)
         _verify_snapshot(staging, expected_version, required_schema)
-    except OSError as exc:
-        _safe_unlink(staging)
-        diagnostics.append(
-            _describe_os_error("staging copy of the verified snapshot", staging, exc)
+        if _file_identity(staging) != staging_identity:
+            raise BackupError(
+                f"rollback staging identity changed after verification: {staging}"
+            )
+    except (OSError, BackupError) as exc:
+        close_diagnostic = None
+        if staging_descriptor is not None:
+            descriptor = staging_descriptor
+            staging_descriptor = None
+            try:
+                os.close(descriptor)
+            except OSError as close_exc:
+                close_diagnostic = (
+                    f"could not close rollback staging handle: "
+                    f"{_os_error_detail(close_exc)}"
+                )
+        cleanup = (
+            _cleanup_owned_file(staging, staging_identity) if staging_created else None
         )
+        if isinstance(exc, OSError):
+            diagnostic = _describe_os_error(
+                "staging copy of the verified snapshot", staging, exc
+            )
+        else:
+            diagnostic = (
+                "rollback aborted before publishing: the staging copy of the "
+                f"verified snapshot did not verify: {exc}"
+            )
+        if cleanup is not None:
+            diagnostic = f"{diagnostic}; staging cleanup: {cleanup}"
+        if close_diagnostic is not None:
+            diagnostic = f"{diagnostic}; {close_diagnostic}"
+        diagnostics.append(diagnostic)
         return RollbackOutcome(
             attempted=True, snapshot=snapshot, diagnostics=tuple(diagnostics)
         )
-    except BackupError as exc:
-        _safe_unlink(staging)
-        diagnostics.append(
-            "rollback aborted before publishing: the staging copy of the verified "
-            f"snapshot did not verify: {exc}"
+    problem = target_identity_problem()
+    if problem is not None:
+        cleanup = _cleanup_owned_file(staging, staging_identity)
+        if cleanup is not None:
+            problem = f"{problem}; staging cleanup: {cleanup}"
+        return RollbackOutcome(
+            attempted=True, snapshot=snapshot, diagnostics=(problem,)
         )
+    try:
+        _remove_required_sidecars(
+            target_path,
+            removed=[],
+            expected_identities=sidecar_identities,
+        )
+    except BackupError as exc:
+        cleanup = _cleanup_owned_file(staging, staging_identity)
+        diagnostic = f"rollback aborted before publishing: {exc}"
+        if cleanup is not None:
+            diagnostic = f"{diagnostic}; staging cleanup: {cleanup}"
+        diagnostics.append(diagnostic)
         return RollbackOutcome(
             attempted=True, snapshot=snapshot, diagnostics=tuple(diagnostics)
         )
     try:
-        _remove_required_sidecars(target_path, removed=[])
+        _assert_sidecars_absent(
+            target_path, stage="after rollback cleanup and before publication"
+        )
     except BackupError as exc:
-        _safe_unlink(staging)
-        diagnostics.append(f"rollback aborted before publishing: {exc}")
+        cleanup = _cleanup_owned_file(staging, staging_identity)
+        diagnostic = f"rollback aborted before publishing: {exc}"
+        if cleanup is not None:
+            diagnostic = f"{diagnostic}; staging cleanup: {cleanup}"
         return RollbackOutcome(
-            attempted=True, snapshot=snapshot, diagnostics=tuple(diagnostics)
+            attempted=True, snapshot=snapshot, diagnostics=(diagnostic,)
+        )
+    problem = target_identity_problem()
+    if problem is not None:
+        cleanup = _cleanup_owned_file(staging, staging_identity)
+        if cleanup is not None:
+            problem = f"{problem}; staging cleanup: {cleanup}"
+        return RollbackOutcome(
+            attempted=True, snapshot=snapshot, diagnostics=(problem,)
         )
     try:
         os.replace(staging, target_path)
     except OSError as exc:
-        _safe_unlink(staging)
-        diagnostics.append(
-            _describe_os_error("publication of the staging copy", target_path, exc)
+        cleanup = _cleanup_owned_file(staging, staging_identity)
+        diagnostic = _describe_os_error(
+            "publication of the staging copy", target_path, exc
         )
+        if cleanup is not None:
+            diagnostic = f"{diagnostic}; staging cleanup: {cleanup}"
+        diagnostics.append(diagnostic)
         return RollbackOutcome(
             attempted=True, snapshot=snapshot, diagnostics=tuple(diagnostics)
+        )
+
+    def published_identity_problem(stage: str) -> str | None:
+        try:
+            published_identity = _file_identity(target_path)
+        except BackupError as exc:
+            return (
+                f"rollback could not verify the published target identity {stage}: "
+                f"{exc}; the verified rollback snapshot is preserved at {snapshot}"
+            )
+        if published_identity != staging_identity:
+            return (
+                f"rollback published target {target_path} does not match the "
+                f"verified staging database {stage}; refusing to report repair and "
+                f"preserving the verified rollback snapshot at {snapshot}"
+            )
+        return None
+
+    identity_problem = published_identity_problem("immediately after publication")
+    if identity_problem is not None:
+        return RollbackOutcome(
+            attempted=True, snapshot=snapshot, diagnostics=(identity_problem,)
+        )
+    try:
+        _assert_sidecars_absent(
+            target_path, stage="during rollback publication"
+        )
+    except BackupError as exc:
+        return RollbackOutcome(
+            attempted=True,
+            snapshot=snapshot,
+            diagnostics=(
+                f"rollback publication left an unresolved sidecar state: {exc}; "
+                f"the verified rollback snapshot is preserved at {snapshot}",
+            ),
         )
     try:
         _verify_snapshot(target_path, expected_version, required_schema)
@@ -2332,7 +2815,34 @@ def _restore_previous_target(
         return RollbackOutcome(
             attempted=True, snapshot=snapshot, diagnostics=tuple(diagnostics)
         )
-    return RollbackOutcome(attempted=True, repaired=True, snapshot=snapshot)
+    identity_problem = published_identity_problem("after verification")
+    if identity_problem is not None:
+        return RollbackOutcome(
+            attempted=True, snapshot=snapshot, diagnostics=(identity_problem,)
+        )
+    try:
+        _assert_sidecars_absent(
+            target_path, stage="after rollback verification and before acceptance"
+        )
+    except BackupError as exc:
+        return RollbackOutcome(
+            attempted=True,
+            snapshot=snapshot,
+            diagnostics=(
+                f"rollback verification left an unresolved sidecar state: {exc}; "
+                f"the verified rollback snapshot is preserved at {snapshot}",
+            ),
+        )
+    return RollbackOutcome(
+        attempted=True,
+        snapshot=snapshot,
+        diagnostics=(
+            "rollback database contents were re-verified, but repair acceptance "
+            "was withheld because arbitrary filesystem writers are not excluded "
+            "from introducing target sidecars; the verified recovery snapshot "
+            f"must be retained at {snapshot}",
+        ),
+    )
 
 
 def _discard_recovery(recovery: RestoreRecovery | None) -> None:
@@ -2353,6 +2863,7 @@ def _recovery_notes(
     replaced: bool,
     sidecar_removed: bool,
     repaired: bool,
+    diagnostics: Sequence[str] = (),
 ) -> list[str]:
     """Diagnostic notes describing the previous target's state after a failure."""
     if recovery is None:
@@ -2364,10 +2875,20 @@ def _recovery_notes(
                 "the previous database was reinstated from a verified rollback "
                 "snapshot and re-verified"
             )
+        elif any(
+            "repair acceptance was withheld" in diagnostic
+            for diagnostic in diagnostics
+        ):
+            notes.append(
+                "the previous database contents were re-verified, but rollback "
+                "was not accepted as repaired; the verified snapshot is preserved "
+                f"at {recovery.snapshot}"
+            )
         elif replaced or sidecar_removed:
             notes.append(
                 "the previous database could not be reinstated from the verified "
-                f"rollback snapshot; that rollback snapshot is preserved at "
+                "rollback snapshot; "
+                "the verified rollback snapshot is preserved at "
                 f"{recovery.snapshot}"
             )
         else:
@@ -2375,8 +2896,8 @@ def _recovery_notes(
     else:
         copies = ", ".join(str(artifact) for artifact in recovery.artifacts)
         notes.append(
-            "the previous target could not be snapshotted (corrupt or "
-            f"unreadable); raw recovery copies are preserved at: {copies}"
+            "the previous filesystem state has no verified rollback snapshot; "
+            f"raw recovery artifacts are preserved at: {copies}"
         )
         notes.append(
             "those copies are raw recovery data, not a verified rollback "
@@ -2420,15 +2941,17 @@ def restore_backup_file(
       SQLite's Online Backup API - capturing committed transactions that still
       live in ``-wal`` - then consolidated and integrity- and schema-verified; a
       corrupt target instead has its main file and sidecars preserved as raw
-      recovery copies. A destructive restore only proceeds once one of those
-      exists, and the replacement is staged to a temporary file and renamed into
-      place with :func:`os.replace`, so the target is only ever the old file or
-      the fully written new one - never a half-written mixture.
+      recovery copies. If the main file is absent, any existing sidecars are
+      preserved as raw recovery artifacts before they are removed. A destructive
+      restore only proceeds once recovery protection exists, and the replacement
+      is staged to a temporary file and renamed into place with
+      :func:`os.replace`, so the target is only ever the old file or the fully
+      written new one - never a half-written mixture.
     * Stale ``-wal`` / ``-journal`` / ``-shm`` sidecars are removed fail-closed
-      (ALPHA-05): each removal result is checked and the path re-verified; if a
-      required sidecar remains the restore aborts *before* publishing, surfacing
-      a :class:`BackupError` with the path and cause rather than reporting
-      success. A hot ``-journal`` is never left beside a replacement main file.
+      (ALPHA-05): each removal is limited to the filesystem identity observed
+      during preparation, then re-verified; if a sidecar changed or remains the
+      restore aborts *before* publishing. A hot ``-journal`` is never left beside
+      a replacement main file.
     * The restored file is re-verified; on any failure the verified rollback
       snapshot is put back *from a separate staging copy* (so the only verified
       snapshot is never consumed before the replacement verifies) and re-verified,
@@ -2437,6 +2960,9 @@ def restore_backup_file(
 
     The caller is responsible for excluding concurrent writers (the Database
     takes the cross-process mutex and the maintenance lease around this call).
+    Sidecar absence is checked after cleanup, across publication, and after
+    verification; these path checks are not an atomic lock against arbitrary
+    non-cooperating filesystem writers.
     """
     backup_path = Path(backup_path)
     target_path = Path(target_path)
@@ -2463,10 +2989,16 @@ def restore_backup_file(
     )
     token = uuid.uuid4().hex
     partial = target_path.with_name(f"{target_path.name}.restore-{token}")
-    had_target = target_path.exists()
+    target_identity = _file_identity(target_path)
+    initial_sidecar_identities = MappingProxyType(
+        _capture_sidecar_identities(target_path)
+    )
+    had_target = target_identity is not None
     recovery: RestoreRecovery | None = None
     replaced = False
     removed_sidecars: list[Path] = []
+    partial_identity: _FileIdentity | None = None
+    partial_identity_error: BackupError | None = None
     try:
         # 2. Establish rollback protection before the target or its sidecars are
         #    modified (ALPHA-04), validated against the complete required schema
@@ -2474,16 +3006,53 @@ def restore_backup_file(
         #    verified recovery. A destructive restore never begins without it.
         if had_target:
             recovery = _prepare_recovery(target_path, token, required_schema)
+        elif initial_sidecar_identities:
+            # A sidecar without its main file is still potentially recoverable.
+            # Preserve the complete raw set before cleanup; do not ask SQLite to
+            # open a nonexistent target and thereby create a new empty database.
+            recovery = _preserve_raw_recovery(target_path, token)
+        cleanup_sidecar_identities = _cleanup_sidecar_identities(
+            target_path, initial_sidecar_identities
+        )
         # 3. Stage the replacement beside the target.
-        copyfile(backup_path, partial)
+        if _file_identity(partial) is not None:
+            raise BackupError(
+                f"restore staging path already exists; refusing to overwrite {partial}"
+            )
+        try:
+            copyfile(backup_path, partial)
+        except OSError:
+            try:
+                partial_identity = _file_identity(partial)
+            except BackupError as identity_error:
+                partial_identity_error = identity_error
+            raise
+        partial_identity = _file_identity(partial)
+        if partial_identity is None:
+            raise BackupError(f"restore staging copy is missing: {partial}")
         _fsync_file(partial)
         # 4. Fail-closed sidecar cleanup, checked before anything is published
         #    (ALPHA-05). Raises BackupError - and publishes nothing - if a
         #    required sidecar survives.
-        _remove_required_sidecars(target_path, removed=removed_sidecars)
+        _remove_required_sidecars(
+            target_path,
+            removed=removed_sidecars,
+            expected_identities=cleanup_sidecar_identities,
+        )
+        _assert_sidecars_absent(
+            target_path, stage="after restore cleanup and before publication"
+        )
         # 5. Publish atomically.
         os.replace(partial, target_path)
         replaced = True
+        if _file_identity(target_path) != partial_identity:
+            raise BackupError(
+                f"published restore target {target_path} changed identity; "
+                "refusing to report success"
+            )
+        _assert_sidecars_absent(
+            target_path, stage="during restore publication"
+        )
         # 6. Prove the restored file is a valid database before declaring success.
         verify_backup(
             target_path,
@@ -2492,15 +3061,71 @@ def restore_backup_file(
             quick_check=quick_check,
             integrity_check=integrity_check,
         )
+        if _file_identity(target_path) != partial_identity:
+            raise BackupError(
+                f"restore target {target_path} changed identity during verification"
+            )
+        _assert_sidecars_absent(
+            target_path, stage="after restore verification and before acceptance"
+        )
     except BaseException as exc:
-        _safe_unlink(partial)
+        cleanup_notes: list[str] = []
+        if partial_identity_error is not None:
+            cleanup_notes.append(
+                f"could not establish restore staging ownership: "
+                f"{partial_identity_error}"
+            )
+        partial_cleanup = _cleanup_owned_file(partial, partial_identity)
+        if partial_cleanup is not None:
+            cleanup_notes.append(f"restore staging cleanup: {partial_cleanup}")
+        published = replaced
+        if not published and partial_identity is not None:
+            try:
+                published = _file_identity(target_path) == partial_identity
+            except BackupError as identity_error:
+                cleanup_notes.append(
+                    f"could not establish whether the restore was published: "
+                    f"{identity_error}"
+                )
+        if published:
+            replaced = True
         # Any sidecar actually removed (``-wal`` / ``-journal`` / ``-shm``) left
         # the previous target altered, so a rollback is warranted even when the
         # main file was never replaced.
         sidecar_removed = bool(removed_sidecars)
         outcome = RollbackOutcome()
         if had_target and (replaced or sidecar_removed):
-            outcome = _restore_previous_target(target_path, recovery, required_schema)
+            expected_target = partial_identity if replaced else target_identity
+            rollback_sidecars = (
+                MappingProxyType({})
+                if replaced
+                else cleanup_sidecar_identities
+            )
+            try:
+                outcome = _restore_previous_target(
+                    target_path,
+                    recovery,
+                    required_schema,
+                    expected_target_identity=expected_target,
+                    sidecar_identities=rollback_sidecars,
+                )
+            except Exception as rollback_error:
+                outcome = RollbackOutcome(
+                    attempted=True,
+                    snapshot=recovery.snapshot if recovery is not None else None,
+                    diagnostics=(f"rollback raised unexpectedly: {rollback_error}",),
+                )
+        elif not had_target and replaced:
+            cleanup = _cleanup_owned_file(target_path, partial_identity)
+            if cleanup is None:
+                cleanup_notes.append(
+                    "the target was originally absent; the restore-created "
+                    "database was removed after the restore failed"
+                )
+            else:
+                cleanup_notes.append(
+                    f"the target was originally absent; rollback cleanup: {cleanup}"
+                )
         # Preserve the original restore error; the rollback outcome is attached
         # to it as diagnostics, never raised in its place.
         if isinstance(exc, BackupError):
@@ -2510,11 +3135,14 @@ def restore_backup_file(
             error.__cause__ = exc
         add_note = getattr(error, "add_note", None)
         if add_note is not None:
+            for message in cleanup_notes:
+                add_note(message)
             for message in _recovery_notes(
                 recovery,
                 replaced=replaced,
                 sidecar_removed=sidecar_removed,
                 repaired=outcome.repaired,
+                diagnostics=outcome.diagnostics,
             ):
                 add_note(message)
             for message in outcome.diagnostics:

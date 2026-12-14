@@ -5,7 +5,6 @@ import ctypes
 import hashlib
 import json
 import os
-import shutil
 import sqlite3
 import sys
 import traceback
@@ -22,6 +21,10 @@ from atomic_lab.storage.database import (
     SCHEMA_VERSION,
     _issue_private_migration_capability,
 )
+from atomic_lab.storage.private_migration_staging import (
+    StagingProvisionError,
+    StagingRootPin,
+)
 
 
 MANIFEST_FORMAT = "atomic-lab-private-migration-v1"
@@ -33,6 +36,9 @@ FILE_SHARE_WRITE = 0x00000002
 OPEN_EXISTING = 3
 FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+CREATE_NEW = 1
+FILE_DISPOSITION_INFO_CLASS = 4
+FILE_ATTRIBUTE_NORMAL = 0x80
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 FILE_ATTRIBUTE_DIRECTORY = 0x10
 INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
@@ -69,6 +75,13 @@ def _normalized_absolute(path: str | Path) -> str:
     if os.path.splitdrive(normalized)[0] == "":
         raise PrivateMigrationError(f"Manifest path is not on a local drive: {normalized}")
     return normalized
+
+
+def _canonical_run_id(value: object) -> str:
+    try:
+        return str(uuid.UUID(str(value)))
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise PrivateMigrationError("Run ID must be a valid UUID") from exc
 
 
 def _sha256(path: Path) -> str:
@@ -123,6 +136,23 @@ def _windows_api():
         wintypes.LPVOID,
     ]
     kernel32.ReadFile.restype = wintypes.BOOL
+    kernel32.WriteFile.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPCVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPVOID,
+    ]
+    kernel32.WriteFile.restype = wintypes.BOOL
+    kernel32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+    kernel32.FlushFileBuffers.restype = wintypes.BOOL
+    kernel32.SetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    kernel32.SetFileInformationByHandle.restype = wintypes.BOOL
     kernel32.SetFilePointerEx.argtypes = [
         wintypes.HANDLE,
         ctypes.c_longlong,
@@ -211,6 +241,33 @@ def _file_identity(kernel32, handle, path: str) -> dict[str, object]:
         "file_id": file_id,
         "size": size,
     }
+
+
+def _same_file_object(left: Mapping[str, object], right: Mapping[str, object]) -> bool:
+    return all(
+        left.get(field) == right.get(field)
+        for field in ("canonical_path", "volume_serial", "file_id")
+    )
+
+
+def _write_preserved_chunk(
+    kernel32,
+    destination_handle,
+    buffer,
+    length: int,
+    destination: Path,
+) -> None:
+    written = wintypes.DWORD()
+    if not kernel32.WriteFile(
+        destination_handle,
+        buffer,
+        length,
+        ctypes.byref(written),
+        None,
+    ):
+        raise _winerror("WriteFile(destination)", str(destination))
+    if written.value != length:
+        raise PrivateMigrationError(f"Short write while preserving {destination}")
 
 
 def _directory_identity(kernel32, handle, path: str) -> dict[str, object]:
@@ -531,8 +588,28 @@ def validate_run_manifest(
     *,
     run_id: str | None = None,
     original_database_path: str | Path | None = None,
+    _staging_pin: StagingRootPin | None = None,
 ) -> dict[str, object]:
+    if run_id is not None:
+        _canonical_run_id(run_id)
     manifest_file = Path(manifest_path)
+    filename_prefix = "migration-manifest-"
+    if not manifest_file.name.startswith(filename_prefix) or not manifest_file.name.endswith(".json"):
+        raise PrivateMigrationError("Run manifest filename must contain a UUID")
+    filename_run_id = manifest_file.name[len(filename_prefix) : -len(".json")]
+    canonical_filename_run_id = _canonical_run_id(filename_run_id)
+    if _staging_pin is None:
+        try:
+            with StagingRootPin() as staging_pin:
+                return validate_run_manifest(
+                    manifest_path,
+                    run_id=run_id,
+                    original_database_path=original_database_path,
+                    _staging_pin=staging_pin,
+                )
+        except StagingProvisionError as exc:
+            raise PrivateMigrationError(str(exc)) from exc
+    _staging_pin.contained_path(manifest_file, label="Run manifest")
     if manifest_file.is_symlink() or not manifest_file.is_file():
         raise PrivateMigrationError("Run manifest must be a regular private file")
     try:
@@ -558,12 +635,11 @@ def validate_run_manifest(
         raise PrivateMigrationError(f"Run manifest missing fields: {', '.join(missing)}")
     if payload["format"] != MANIFEST_FORMAT:
         raise PrivateMigrationError("Run manifest format is not authorized")
-    if run_id is not None and str(payload["run_id"]) != str(run_id):
+    canonical_run_id = _canonical_run_id(payload["run_id"])
+    if run_id is not None and canonical_run_id != _canonical_run_id(run_id):
         raise PrivateMigrationError("Run manifest run ID does not match")
-    try:
-        uuid.UUID(str(payload["run_id"]))
-    except ValueError as exc:
-        raise PrivateMigrationError("Run manifest has an invalid run ID") from exc
+    if canonical_filename_run_id != canonical_run_id:
+        raise PrivateMigrationError("Run manifest filename does not match its UUID")
     try:
         payload["volume_serial"] = int(payload["volume_serial"])
         payload["size"] = int(payload["size"])
@@ -577,6 +653,19 @@ def validate_run_manifest(
     original = _normalized_absolute(payload["original_database_path"])
     private = _normalized_absolute(payload["private_database_path"])
     staging_root = _normalized_absolute(payload["staging_root"])
+    try:
+        approved_root = _staging_pin.require_root(staging_root)
+        if Path(manifest_file).parent.resolve(strict=True) != approved_root:
+            raise PrivateMigrationError("Run manifest must be directly under its staging root")
+        private_candidate = _staging_pin.contained_path(
+            private,
+            label="Private database",
+        )
+        if not Path(private_candidate).parent.is_dir():
+            raise PrivateMigrationError("Private database parent directory is missing")
+        _staging_pin.ensure_directory(Path(private_candidate).parent)
+    except StagingProvisionError as exc:
+        raise PrivateMigrationError(str(exc)) from exc
     if original == private:
         raise PrivateMigrationError("Original and private database paths must differ")
     if os.path.normcase(original) == os.path.normcase(private):
@@ -654,7 +743,32 @@ def create_run_manifest(
     original_database_path: str | Path,
     private_database_path: str | Path,
     staging_root: str | Path,
+    _staging_pin: StagingRootPin | None = None,
 ) -> dict[str, object]:
+    canonical_run_id = _canonical_run_id(run_id)
+    if _staging_pin is None:
+        try:
+            with StagingRootPin() as staging_pin:
+                return create_run_manifest(
+                    run_id=run_id,
+                    original_database_path=original_database_path,
+                    private_database_path=private_database_path,
+                    staging_root=staging_root,
+                    _staging_pin=staging_pin,
+                )
+        except StagingProvisionError as exc:
+            raise PrivateMigrationError(str(exc)) from exc
+    try:
+        approved_root = _staging_pin.require_root(staging_root)
+        private_candidate = _staging_pin.contained_path(
+            private_database_path,
+            label="Private database",
+        )
+        if not Path(private_candidate).parent.is_dir():
+            raise PrivateMigrationError("Private database parent directory is missing")
+        _staging_pin.ensure_directory(Path(private_candidate).parent)
+    except StagingProvisionError as exc:
+        raise PrivateMigrationError(str(exc)) from exc
     private = Path(_normalized_absolute(private_database_path))
     if os.name == "nt":
         private_text = _reject_reparse_components(private)
@@ -678,7 +792,7 @@ def create_run_manifest(
         "run_id": str(run_id),
         "original_database_path": _normalized_absolute(original_database_path),
         "private_database_path": _normalized_absolute(private),
-        "staging_root": _normalized_absolute(staging_root),
+        "staging_root": str(approved_root),
         "canonical_database_path": (
             str(identity.get("canonical_path"))
             if os.name == "nt"
@@ -690,7 +804,8 @@ def create_run_manifest(
         "sha256": sha256,
         "captured_at": datetime.now(timezone.utc).isoformat(),
     }
-    manifest_path = Path(_normalized_absolute(staging_root)) / f"migration-manifest-{run_id}.json"
+    manifest_path = approved_root / f"migration-manifest-{canonical_run_id}.json"
+    _staging_pin.verify_directory(approved_root)
     _fsync_json_atomic(manifest_path, payload)
     return payload
 
@@ -1079,13 +1194,42 @@ def verify_durable_backup_evidence(
         raise PrivateMigrationError("Durable backup evidence changed before DDL")
 
 
-def _copy_locked_handle(kernel32, handle, destination: Path, label: str) -> None:
+def _copy_locked_handle(
+    kernel32,
+    handle,
+    destination: Path,
+    label: str,
+    staging_pin: StagingRootPin,
+) -> None:
+    if os.name != "nt":
+        raise PrivateMigrationError(
+            "Security-sensitive migration copies require Windows handle ownership"
+        )
+    try:
+        staging_pin.contained_path(label, label="Preserved source")
+        staging_pin.contained_path(destination, label="Preserved destination")
+        staging_pin.ensure_directory(destination.parent)
+    except StagingProvisionError as exc:
+        raise PrivateMigrationError(str(exc)) from exc
     source_identity = _file_identity(kernel32, handle, label)
     source_hash = _sha256_handle(kernel32, handle, label)
-    position = ctypes.c_longlong()
-    if not kernel32.SetFilePointerEx(handle, 0, ctypes.byref(position), 0):
-        raise _winerror("SetFilePointerEx", label)
-    with destination.open("xb") as target:
+    owned = kernel32.CreateFileW(
+        str(destination),
+        GENERIC_READ | 0x40000000 | FILE_READ_ATTRIBUTES | 0x00010000,
+        0,
+        None,
+        CREATE_NEW,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if owned == wintypes.HANDLE(-1).value:
+        raise _winerror("CreateFileW(exclusive preserved destination)", str(destination))
+    owned_identity = None
+    try:
+        owned_identity = _file_identity(kernel32, owned, str(destination))
+        position = ctypes.c_longlong()
+        if not kernel32.SetFilePointerEx(handle, 0, ctypes.byref(position), 0):
+            raise _winerror("SetFilePointerEx(source)", label)
         while True:
             buffer = ctypes.create_string_buffer(1024 * 1024)
             read_count = wintypes.DWORD()
@@ -1096,41 +1240,138 @@ def _copy_locked_handle(kernel32, handle, destination: Path, label: str) -> None
                 ctypes.byref(read_count),
                 None,
             ):
-                raise _winerror("ReadFile", label)
+                raise _winerror("ReadFile(source)", label)
             if read_count.value == 0:
                 break
-            target.write(buffer.raw[: read_count.value])
-        target.flush()
-        os.fsync(target.fileno())
-    if (
-        destination.stat().st_size != int(source_identity["size"])
-        or _sha256(destination) != source_hash
-    ):
-        raise PrivateMigrationError(f"Preserved copy verification failed: {destination}")
+            _write_preserved_chunk(
+                kernel32,
+                owned,
+                buffer,
+                read_count.value,
+                destination,
+            )
+        if not kernel32.FlushFileBuffers(owned):
+            raise _winerror("FlushFileBuffers(destination)", str(destination))
+        current_identity = _file_identity(kernel32, owned, str(destination))
+        if not _same_file_object(current_identity, owned_identity):
+            raise PrivateMigrationError(
+                f"Preserved destination identity changed: {destination}"
+            )
+        final_source_identity = _file_identity(kernel32, handle, label)
+        if (
+            int(current_identity["size"]) != int(source_identity["size"])
+            or _sha256_handle(kernel32, owned, str(destination)) != source_hash
+            or not _same_file_object(final_source_identity, source_identity)
+            or int(final_source_identity["size"]) != int(source_identity["size"])
+            or _sha256_handle(kernel32, handle, label) != source_hash
+        ):
+            raise PrivateMigrationError(
+                f"Preserved copy verification failed: {destination}"
+            )
+        staging_pin.verify_directory(destination.parent)
+    except BaseException as exc:
+        cleanup_error = None
+        try:
+            current = _file_identity(kernel32, owned, str(destination))
+            if owned_identity is not None and _same_file_object(current, owned_identity):
+                disposition = ctypes.c_byte(1)
+                if not kernel32.SetFileInformationByHandle(
+                    owned,
+                    FILE_DISPOSITION_INFO_CLASS,
+                    ctypes.byref(disposition),
+                    ctypes.sizeof(disposition),
+                ):
+                    cleanup_error = _winerror(
+                        "SetFileInformationByHandle(delete owned copy)",
+                        str(destination),
+                    )
+            else:
+                cleanup_error = PrivateMigrationError(
+                    f"Preserved destination ownership changed; artifact retained: {destination}"
+                )
+        except BaseException as cleanup_exc:
+            cleanup_error = cleanup_exc
+        if not kernel32.CloseHandle(owned):
+            close_error = _winerror("CloseHandle(destination)", str(destination))
+            cleanup_error = close_error if cleanup_error is None else RuntimeError(
+                f"{cleanup_error}; {close_error}"
+            )
+        if cleanup_error is not None:
+            try:
+                exc.add_note(f"Preserved-copy cleanup diagnostic: {cleanup_error}")
+            except AttributeError:
+                pass
+        raise
+    else:
+        if not kernel32.CloseHandle(owned):
+            raise _winerror("CloseHandle(destination)", str(destination))
 
 
-def _copy_and_verify_file(source: Path, destination: Path) -> None:
-    source_size = source.stat().st_size
-    source_hash = _sha256(source)
-    shutil.copy2(source, destination)
-    if destination.stat().st_size != source_size or _sha256(destination) != source_hash:
-        raise PrivateMigrationError(f"Preserved copy verification failed: {destination}")
+def _copy_and_verify_file(
+    source: Path,
+    destination: Path,
+    staging_pin: StagingRootPin,
+) -> None:
+    if os.name != "nt":
+        raise PrivateMigrationError(
+            "Security-sensitive migration copies require Windows handle ownership"
+        )
+    source = Path(source)
+    if source.is_symlink() or not source.is_file():
+        raise PrivateMigrationError(f"Preserved source must be a regular file: {source}")
+    try:
+        staging_pin.contained_path(source, label="Preserved source")
+        staging_pin.contained_path(destination, label="Preserved destination")
+        staging_pin.ensure_directory(destination.parent)
+    except StagingProvisionError as exc:
+        raise PrivateMigrationError(str(exc)) from exc
+    kernel32 = _windows_api()
+    source_path = _reject_reparse_components(source)
+    source_handle = _open_private_handle(kernel32, source_path)
+    try:
+        _file_identity(kernel32, source_handle, source_path)
+        _copy_locked_handle(
+            kernel32,
+            source_handle,
+            destination,
+            source_path,
+            staging_pin,
+        )
+    except BaseException as exc:
+        if not kernel32.CloseHandle(source_handle):
+            try:
+                exc.add_note(str(_winerror("CloseHandle(source)", source_path)))
+            except AttributeError:
+                pass
+        raise
+    else:
+        if not kernel32.CloseHandle(source_handle):
+            raise _winerror("CloseHandle(source)", source_path)
 
 
 def _copy_raw_staged_input(
     pin: WindowsIdentityPin,
     staging_root: Path,
+    staging_pin: StagingRootPin,
     *,
     allow_existing: bool = False,
 ) -> Path:
-    raw_directory = staging_root / f"raw-staged-input-{pin.manifest['run_id']}"
+    canonical_run_id = _canonical_run_id(pin.manifest["run_id"])
+    raw_directory = staging_root / f"raw-staged-input-{canonical_run_id}"
     if raw_directory.exists():
         if not allow_existing:
             raise PrivateMigrationError(
                 f"Raw staged-input destination already exists: {raw_directory}"
             )
+        try:
+            staging_pin.verify_directory(raw_directory)
+        except StagingProvisionError as exc:
+            raise PrivateMigrationError(str(exc)) from exc
         return raw_directory / pin.path.name
-    raw_directory.mkdir()
+    try:
+        staging_pin.ensure_directory(raw_directory)
+    except StagingProvisionError as exc:
+        raise PrivateMigrationError(str(exc)) from exc
     if os.name == "nt":
         pin.verify()
         for path, handle, identity in [
@@ -1139,7 +1380,13 @@ def _copy_raw_staged_input(
             if identity is None or handle is None:
                 raise PrivateMigrationError(f"Missing held input identity for {path}")
             destination = raw_directory / path.name
-            _copy_locked_handle(pin.kernel32, handle, destination, str(path))
+            _copy_locked_handle(
+                pin.kernel32,
+                handle,
+                destination,
+                str(path),
+                staging_pin,
+            )
             if _sha256(destination) != _sha256_handle(
                 pin.kernel32,
                 handle,
@@ -1149,13 +1396,17 @@ def _copy_raw_staged_input(
         for suffix in ("-wal", "-shm", "-journal"):
             sidecar = Path(str(pin.path) + suffix)
             if sidecar.is_file():
-                _copy_and_verify_file(sidecar, raw_directory / sidecar.name)
+                _copy_and_verify_file(
+                    sidecar,
+                    raw_directory / sidecar.name,
+                    staging_pin,
+                )
         pin.verify()
     else:
         for suffix in ("", "-wal", "-shm", "-journal"):
             source = Path(str(pin.path) + suffix)
             if source.is_file():
-                _copy_and_verify_file(source, raw_directory / source.name)
+                _copy_and_verify_file(source, raw_directory / source.name, staging_pin)
     return raw_directory / pin.path.name
 
 
@@ -1166,6 +1417,7 @@ def _copy_failure_artifacts(
     backup: Path,
     error: BaseException,
     pin: WindowsIdentityPin,
+    staging_pin: StagingRootPin,
     raw_input_database: Path | None,
 ) -> dict[str, object]:
     staging_root = Path(str(manifest["staging_root"]))
@@ -1173,16 +1425,17 @@ def _copy_failure_artifacts(
         raw_input_database = _copy_raw_staged_input(
             pin,
             staging_root,
+            staging_pin,
             allow_existing=True,
         )
     raw_directory = raw_input_database.parent
 
     recovery_directory = staging_root / f"private-migration-recovery-{uuid.uuid4().hex}"
-    recovery_directory.mkdir(parents=False)
+    staging_pin.ensure_directory(recovery_directory)
     failed_directory = recovery_directory / "failed"
     backup_directory = recovery_directory / "verified-v8-backup"
-    failed_directory.mkdir()
-    backup_directory.mkdir()
+    staging_pin.ensure_directory(failed_directory)
+    staging_pin.ensure_directory(backup_directory)
 
     verified_backup = False
     verified_backup_evidence: dict[str, object] | None = None
@@ -1226,6 +1479,7 @@ def _copy_failure_artifacts(
                         handle,
                         failed_directory / (private_database.name + suffix),
                         str(source),
+                        staging_pin,
                     )
         else:
             for suffix in ("", "-wal", "-shm", "-journal"):
@@ -1234,6 +1488,7 @@ def _copy_failure_artifacts(
                     _copy_and_verify_file(
                         source,
                         failed_directory / (private_database.name + suffix),
+                        staging_pin,
                     )
     finally:
         for _source, handle in reversed(recovery_handles):
@@ -1246,18 +1501,21 @@ def _copy_failure_artifacts(
             _copy_and_verify_file(
                 source,
                 backup_directory / (backup.name + suffix),
+                staging_pin,
             )
     backup_metadata = backup_store.backup_metadata_path(backup)
     if backup_metadata.is_file():
         _copy_and_verify_file(
             backup_metadata,
             backup_directory / backup_metadata.name,
+            staging_pin,
         )
     backup_evidence = backup.with_name(backup.name + ".migration-evidence.json")
     if backup_evidence.is_file():
         _copy_and_verify_file(
             backup_evidence,
             backup_directory / backup_evidence.name,
+            staging_pin,
         )
     if verified_backup:
         preserved_backup = backup_directory / backup.name
@@ -1281,12 +1539,9 @@ def _copy_failure_artifacts(
 
     if verified_backup:
         new_private_directory = staging_root / f"private-working-{uuid.uuid4().hex}"
-        new_private_directory.mkdir()
+        staging_pin.ensure_directory(new_private_directory)
         new_private_database = new_private_directory / "atomic-lab.db"
-        with new_private_database.open("xb") as target, backup.open("rb") as source:
-            shutil.copyfileobj(source, target, 1024 * 1024)
-            target.flush()
-            os.fsync(target.fileno())
+        _copy_and_verify_file(backup, new_private_database, staging_pin)
         if (
             verified_backup_evidence is None
             or new_private_database.stat().st_size
@@ -1337,17 +1592,35 @@ def migrate_private_database(
     *,
     run_id: str | None = None,
     original_database_path: str | Path | None = None,
+    _staging_pin: StagingRootPin | None = None,
 ) -> dict[str, object]:
+    if _staging_pin is None:
+        try:
+            with StagingRootPin() as staging_pin:
+                return migrate_private_database(
+                    manifest_path,
+                    run_id=run_id,
+                    original_database_path=original_database_path,
+                    _staging_pin=staging_pin,
+                )
+        except StagingProvisionError as exc:
+            raise PrivateMigrationError(str(exc)) from exc
     manifest = validate_run_manifest(
         manifest_path,
         run_id=run_id,
         original_database_path=original_database_path,
+        _staging_pin=_staging_pin,
     )
     private_database = Path(str(manifest["private_database_path"]))
     staging_root = Path(str(manifest["staging_root"]))
+    try:
+        _staging_pin.verify_directory(private_database.parent)
+    except StagingProvisionError as exc:
+        raise PrivateMigrationError(str(exc)) from exc
     backup_directory = staging_root / "verified-v8-backup"
-    backup_directory.mkdir(parents=True, exist_ok=True)
-    backup = backup_directory / f"atomic-lab-v8-{manifest['run_id']}.db"
+    _staging_pin.ensure_directory(backup_directory)
+    canonical_run_id = _canonical_run_id(manifest["run_id"])
+    backup = backup_directory / f"atomic-lab-v8-{canonical_run_id}.db"
 
     pin = WindowsIdentityPin(private_database, manifest)
     database: Database | None = None
@@ -1374,10 +1647,10 @@ def migrate_private_database(
                     )
                     raw_input_database = (
                         staging_root
-                        / f"raw-staged-input-{manifest['run_id']}"
+                        / f"raw-staged-input-{canonical_run_id}"
                         / private_database.name
                     )
-                    _copy_raw_staged_input(pin, staging_root)
+                    _copy_raw_staged_input(pin, staging_root, _staging_pin)
                     before = capture_data_preservation(database.connection)
                     pin.verify()
                     evidence = create_verified_v8_backup(database, backup)
@@ -1404,6 +1677,7 @@ def migrate_private_database(
                         backup=backup,
                         error=exc,
                         pin=pin,
+                        staging_pin=_staging_pin,
                         raw_input_database=raw_input_database,
                     )
                     return {
@@ -1434,6 +1708,7 @@ def migrate_private_database(
                 backup=backup,
                 error=exc,
                 pin=pin,
+                staging_pin=_staging_pin,
                 raw_input_database=raw_input_database,
             )
             return {
