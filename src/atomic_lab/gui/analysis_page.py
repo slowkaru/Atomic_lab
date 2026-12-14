@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 
 import chess
@@ -164,6 +165,8 @@ class AnalysisPage(QWidget):
         self._arrow_timer.timeout.connect(self._redraw_live_arrows)
         self._pending_arrow_refresh = False
         self._last_partial: PositionAnalysis | None = None
+        # Optional performance instrumentation (set by MainWindow if enabled)
+        self._perf_operation_timer = None
 
         self._build_ui()
         self._refresh_variation_selector()
@@ -1657,45 +1660,47 @@ class AnalysisPage(QWidget):
             self._arrow_timer.start()
 
     def _poll_analysis(self) -> None:
-        if self._request is None:
+        timer = self._perf_operation_timer
+        with timer.measure("analysis._poll_analysis") if timer is not None else nullcontext():
+            if self._request is None:
+                self._poll_timer.stop()
+                self._arrow_timer.stop()
+                return
+            if not self._request.future.done():
+                partial = self._request.get_partial()
+                if (
+                    partial is not None
+                    and partial is not self._last_partial
+                    and partial.fen == self.session.fen()
+                    and self._request_fen == self.session.fen()
+                    and partial.variations
+                ):
+                    self._last_partial = partial
+                    self._show_live_analysis(partial)
+                return
+            request = self._request
+            callback = self._request_callback
+            self._request = None
+            self._request_callback = None
             self._poll_timer.stop()
             self._arrow_timer.stop()
-            return
-        if not self._request.future.done():
-            partial = self._request.get_partial()
-            if (
-                partial is not None
-                and partial is not self._last_partial
-                and partial.fen == self.session.fen()
-                and self._request_fen == self.session.fen()
-                and partial.variations
-            ):
-                self._last_partial = partial
-                self._show_live_analysis(partial)
-            return
-        request = self._request
-        callback = self._request_callback
-        self._request = None
-        self._request_callback = None
-        self._poll_timer.stop()
-        self._arrow_timer.stop()
-        self._pending_arrow_refresh = False
-        self.progress.hide()
-        self.stop_button.setEnabled(False)
-        self.engine_status_label.setText("Idle")
-        try:
-            result = request.future.result()
-        except AnalysisCancelled:
-            self.board_status.setText("Analysis cancelled")
-            return
-        except EngineError as exc:
-            self.board_status.setText(str(exc))
-            return
-        except Exception as exc:
-            self.board_status.setText(f"Engine error: {exc}")
-            return
-        if callback is not None:
-            callback(result)
+            self._pending_arrow_refresh = False
+            self.progress.hide()
+            self.stop_button.setEnabled(False)
+            self.engine_status_label.setText("Idle")
+            try:
+                result = request.future.result()
+            except AnalysisCancelled:
+                self.board_status.setText("Analysis cancelled")
+                return
+            except EngineError as exc:
+                self.board_status.setText(str(exc))
+                return
+            except Exception as exc:
+                self.board_status.setText(f"Engine error: {exc}")
+                return
+            if callback is not None:
+                callback(result)
 
     def _stop_analysis(self) -> None:
         if self._request is not None and self.engine_service is not None:
@@ -1709,42 +1714,44 @@ class AnalysisPage(QWidget):
         self.stop_button.setEnabled(False)
 
     def _show_live_analysis(self, analysis: PositionAnalysis) -> None:
-        if analysis.fen != self.session.fen():
-            return
-        self.current_analysis = analysis
-        self.variations.clear()
-        for line in analysis.variations:
-            score = score_to_white(line.score_white)
-            item = QListWidgetItem(
-                f"#{line.multipv}  {score / 100:+.2f}  {' '.join(line.pv)}"
-            )
-            item.setData(Qt.ItemDataRole.UserRole, line.pv)
-            self.variations.addItem(item)
+        timer = self._perf_operation_timer
+        with timer.measure("analysis._show_live_analysis") if timer is not None else nullcontext():
+            if analysis.fen != self.session.fen():
+                return
+            self.current_analysis = analysis
+            self.variations.clear()
+            for line in analysis.variations:
+                score = score_to_white(line.score_white)
+                item = QListWidgetItem(
+                    f"#{line.multipv}  {score / 100:+.2f}  {' '.join(line.pv)}"
+                )
+                item.setData(Qt.ItemDataRole.UserRole, line.pv)
+                self.variations.addItem(item)
 
-        score = score_to_white(analysis.best_variation.score_white)
-        self.evaluation_bar.set_score(score)
-        self.eval_score_label.setText(f"{score / 100:+.2f}")
-        self.eval_perspective_label.setText(
-            "Black perspective"
-            if self.board_widget.orientation == chess.BLACK
-            else "White perspective"
-        )
-        self.lines_depth_label.setText(f"Depth {analysis.depth}")
-        self.depth_info_label.setText(str(analysis.depth))
-        self.seldepth_info_label.setText(
-            str(analysis.seldepth) if analysis.seldepth else "—"
-        )
-        self.nodes_info_label.setText(f"{analysis.nodes:,}")
-        self.nps_info_label.setText(f"{analysis.nps:,}" if analysis.nps else "—")
-        self.time_info_label.setText(
-            f"{analysis.time_ms / 1000:.1f}s" if analysis.time_ms else "—"
-        )
-        self.engine_status_label.setText(f"Analyzing… depth {analysis.depth}")
-        self.eval_label.setText(
-            f"Evaluation: {score / 100:+.2f} (White perspective)  •  "
-            f"Depth {analysis.depth}  •  Nodes {analysis.nodes:,}"
-        )
-        self._pending_arrow_refresh = True
+            score = score_to_white(analysis.best_variation.score_white)
+            self.evaluation_bar.set_score(score)
+            self.eval_score_label.setText(f"{score / 100:+.2f}")
+            self.eval_perspective_label.setText(
+                "Black perspective"
+                if self.board_widget.orientation == chess.BLACK
+                else "White perspective"
+            )
+            self.lines_depth_label.setText(f"Depth {analysis.depth}")
+            self.depth_info_label.setText(str(analysis.depth))
+            self.seldepth_info_label.setText(
+                str(analysis.seldepth) if analysis.seldepth else "—"
+            )
+            self.nodes_info_label.setText(f"{analysis.nodes:,}")
+            self.nps_info_label.setText(f"{analysis.nps:,}" if analysis.nps else "—")
+            self.time_info_label.setText(
+                f"{analysis.time_ms / 1000:.1f}s" if analysis.time_ms else "—"
+            )
+            self.engine_status_label.setText(f"Analyzing… depth {analysis.depth}")
+            self.eval_label.setText(
+                f"Evaluation: {score / 100:+.2f} (White perspective)  •  "
+                f"Depth {analysis.depth}  •  Nodes {analysis.nodes:,}"
+            )
+            self._pending_arrow_refresh = True
 
     def _redraw_live_arrows(self) -> None:
         if not self._pending_arrow_refresh:
@@ -1910,46 +1917,48 @@ class AnalysisPage(QWidget):
             self._submit_threat_analysis(self.session.fen())
 
     def _refresh_arrows(self) -> None:
-        var_alphas = (225, 150, 100, 68, 48)
-        var_widths = (6.0, 5.0, 4.3, 3.7, 3.2)
-        threat_alphas = (210, 145, 95, 65, 45)
-        threat_widths = (5.5, 4.6, 4.0, 3.4, 3.0)
+        timer = self._perf_operation_timer
+        with timer.measure("analysis._refresh_arrows") if timer is not None else nullcontext():
+            var_alphas = (225, 150, 100, 68, 48)
+            var_widths = (6.0, 5.0, 4.3, 3.7, 3.2)
+            threat_alphas = (210, 145, 95, 65, 45)
+            threat_widths = (5.5, 4.6, 4.0, 3.4, 3.0)
 
-        analysis = self.current_analysis
-        if analysis is not None and analysis.variations and self.show_variation_arrows.isChecked():
-            ordered = sorted(analysis.variations, key=lambda v: v.multipv)
-            # When Show Threat is also enabled, limit variation arrows to 1st best move only.
-            limit = 1 if self.show_threat.isChecked() else len(ordered)
-            arrows: list[ArrowSpec] = []
-            for idx, line in enumerate(ordered[:limit]):
-                if not line.pv:
-                    continue
-                alpha = var_alphas[idx] if idx < len(var_alphas) else max(32, 48 - (idx - 4) * 8)
-                width = var_widths[idx] if idx < len(var_widths) else 3.0
-                arrows.append(ArrowSpec(uci=line.pv[0], color=None, alpha=alpha, width=width))
-            self.board_widget.set_best_move(analysis.best_move)
-            self.board_widget.set_variation_arrows(arrows)
-        else:
-            self.board_widget.set_best_move(None)
-            self.board_widget.set_variation_arrows([])
+            analysis = self.current_analysis
+            if analysis is not None and analysis.variations and self.show_variation_arrows.isChecked():
+                ordered = sorted(analysis.variations, key=lambda v: v.multipv)
+                # When Show Threat is also enabled, limit variation arrows to 1st best move only.
+                limit = 1 if self.show_threat.isChecked() else len(ordered)
+                arrows: list[ArrowSpec] = []
+                for idx, line in enumerate(ordered[:limit]):
+                    if not line.pv:
+                        continue
+                    alpha = var_alphas[idx] if idx < len(var_alphas) else max(32, 48 - (idx - 4) * 8)
+                    width = var_widths[idx] if idx < len(var_widths) else 3.0
+                    arrows.append(ArrowSpec(uci=line.pv[0], color=None, alpha=alpha, width=width))
+                self.board_widget.set_best_move(analysis.best_move)
+                self.board_widget.set_variation_arrows(arrows)
+            else:
+                self.board_widget.set_best_move(None)
+                self.board_widget.set_variation_arrows([])
 
-        if (
-            self.show_threat.isChecked()
-            and self.current_threat_analysis is not None
-            and self._threat_for_fen == self.session.fen()
-            and self.current_threat_analysis.variations
-        ):
-            ordered_threats = sorted(self.current_threat_analysis.variations, key=lambda v: v.multipv)
-            t_arrows: list[ArrowSpec] = []
-            for idx, line in enumerate(ordered_threats):
-                if not line.pv:
-                    continue
-                alpha = threat_alphas[idx] if idx < len(threat_alphas) else max(30, 45 - (idx - 4) * 8)
-                width = threat_widths[idx] if idx < len(threat_widths) else 2.8
-                t_arrows.append(ArrowSpec(uci=line.pv[0], color="#d9534f", alpha=alpha, width=width))
-            self.board_widget.set_threat_arrows(t_arrows)
-        else:
-            self.board_widget.set_threat_arrows([])
+            if (
+                self.show_threat.isChecked()
+                and self.current_threat_analysis is not None
+                and self._threat_for_fen == self.session.fen()
+                and self.current_threat_analysis.variations
+            ):
+                ordered_threats = sorted(self.current_threat_analysis.variations, key=lambda v: v.multipv)
+                t_arrows: list[ArrowSpec] = []
+                for idx, line in enumerate(ordered_threats):
+                    if not line.pv:
+                        continue
+                    alpha = threat_alphas[idx] if idx < len(threat_alphas) else max(30, 45 - (idx - 4) * 8)
+                    width = threat_widths[idx] if idx < len(threat_widths) else 2.8
+                    t_arrows.append(ArrowSpec(uci=line.pv[0], color="#d9534f", alpha=alpha, width=width))
+                self.board_widget.set_threat_arrows(t_arrows)
+            else:
+                self.board_widget.set_threat_arrows([])
 
     def _move_analysis_done(self, before: PositionAnalysis, after: PositionAnalysis, record) -> None:
         # Phase 10K.2: central shutdown gate. Once shutdown has started this

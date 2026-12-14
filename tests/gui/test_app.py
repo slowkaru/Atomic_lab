@@ -3,11 +3,77 @@ from __future__ import annotations
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QCloseEvent, QGuiApplication
 from PySide6.QtWidgets import QApplication
+import pytest
 
-from atomic_lab.gui.app import MainWindow, _self_test_report_path
+from atomic_lab.gui.app import (
+    MainWindow,
+    _self_test_report_path,
+    _write_measurement_startup_marker,
+)
 from atomic_lab.gui.themes import BOARD_PRESETS, load_appearance
 from atomic_lab.storage.database import Database
 from atomic_lab.storage.repositories import SettingsRepository
+
+
+def test_measurement_startup_marker_binds_process_run_path_and_stage(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import json
+    import os
+
+    marker_root = tmp_path / "markers"
+    database_path = tmp_path / "private" / "atomic-lab.db"
+    database_path.parent.mkdir()
+    monkeypatch.setenv("ATOMIC_LAB_STARTUP_MARKER_ROOT", str(marker_root))
+    monkeypatch.setenv("ATOMIC_LAB_MEASUREMENT_RUN_ID", "fixture-run-id")
+
+    _write_measurement_startup_marker("database_path_validated", database_path)
+
+    marker = json.loads(
+        (marker_root / "database_path_validated.json").read_text(encoding="utf-8")
+    )
+    assert marker == {
+        "process_id": os.getpid(),
+        "run_id": "fixture-run-id",
+        "timestamp": marker["timestamp"],
+        "resolved_database_path": str(database_path.resolve()),
+        "initialization_stage": "database_path_validated",
+    }
+    assert marker["timestamp"]
+
+
+def test_measurement_startup_marker_fails_closed_without_run_id(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ATOMIC_LAB_STARTUP_MARKER_ROOT", str(tmp_path))
+    monkeypatch.delenv("ATOMIC_LAB_MEASUREMENT_RUN_ID", raising=False)
+
+    with pytest.raises(RuntimeError, match="RUN_ID is required"):
+        _write_measurement_startup_marker(
+            "database_preflight_complete",
+            tmp_path / "atomic-lab.db",
+        )
+
+
+def test_measurement_startup_marker_does_not_replace_existing(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    marker_root = tmp_path / "markers"
+    marker_root.mkdir()
+    marker_path = marker_root / "database_initialized.json"
+    marker_path.write_text("preserved", encoding="utf-8")
+    monkeypatch.setenv("ATOMIC_LAB_STARTUP_MARKER_ROOT", str(marker_root))
+    monkeypatch.setenv("ATOMIC_LAB_MEASUREMENT_RUN_ID", "fixture-run-id")
+
+    with pytest.raises(FileExistsError):
+        _write_measurement_startup_marker(
+            "database_initialized",
+            tmp_path / "atomic-lab.db",
+        )
+    assert marker_path.read_text(encoding="utf-8") == "preserved"
 
 
 def test_main_window_builds_all_existing_pages_and_dashboard(qtbot, tmp_path) -> None:

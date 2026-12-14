@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 import os
 import sys
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QSize, QThreadPool, QTimer, Qt, Signal, Slot
@@ -48,6 +50,7 @@ from atomic_lab.storage.database import (
     SharedReadersBusy,
     peek_database_state,
     requires_protected_upgrade,
+    validate_expected_database_path,
 )
 from atomic_lab.storage.repositories import SettingsRepository
 from atomic_lab.storage.self_test import run_storage_self_test
@@ -168,6 +171,8 @@ class MainWindow(QMainWindow):
         self._shutdown_poll_timer = QTimer(self)
         self._shutdown_poll_timer.setInterval(100)
         self._shutdown_poll_timer.timeout.connect(self._poll_shutdown_drain)
+        # Optional performance instrumentation (set by main() if enabled)
+        self._perf_collector = None
         self._reconciliation_cancel: threading.Event | None = None
         self._reconciliation_pool: QThreadPool | None = None
         self.credentials = CredentialStore()
@@ -946,6 +951,40 @@ def database_path() -> Path:
     return base / "AtomicLab" / "atomic-lab.db"
 
 
+def _write_measurement_startup_marker(stage: str, path: Path) -> None:
+    marker_root = os.environ.get("ATOMIC_LAB_STARTUP_MARKER_ROOT")
+    if not marker_root:
+        return
+    run_id = os.environ.get("ATOMIC_LAB_MEASUREMENT_RUN_ID")
+    if not run_id:
+        raise RuntimeError(
+            "ATOMIC_LAB_MEASUREMENT_RUN_ID is required when startup markers are enabled"
+        )
+    marker_names = {
+        "database_path_validated": "database_path_validated.json",
+        "database_preflight_complete": "database_preflight_complete.json",
+        "database_initialized": "database_initialized.json",
+    }
+    try:
+        filename = marker_names[stage]
+    except KeyError as exc:
+        raise ValueError(f"Unknown startup initialization stage: {stage}") from exc
+    marker = {
+        "process_id": os.getpid(),
+        "run_id": run_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "resolved_database_path": str(path.resolve()),
+        "initialization_stage": stage,
+    }
+    marker_path = Path(marker_root) / filename
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    with marker_path.open("x", encoding="utf-8") as marker_file:
+        json.dump(marker, marker_file, sort_keys=True)
+        marker_file.write("\n")
+        marker_file.flush()
+        os.fsync(marker_file.fileno())
+
+
 def _self_test_report_path(argv: list[str]) -> str | None:
     """Return the report path when ``--self-test`` was requested, else ``None``.
 
@@ -996,6 +1035,17 @@ def main() -> int:
     load_application_fonts()
     app.setStyle("Fusion")
     path = database_path()
+    try:
+        validate_expected_database_path(path)
+    except ValueError as exc:
+        QMessageBox.critical(None, "Atomic Lab database error", str(exc))
+        return 1
+    try:
+        _write_measurement_startup_marker("database_path_validated", path)
+    except (OSError, RuntimeError, ValueError) as exc:
+        LOGGER.exception("Could not publish database path validation marker")
+        QMessageBox.critical(None, "Atomic Lab startup error", str(exc))
+        return 1
     # Read-only preflight: never open a writable handle (or enable WAL) for a
     # database this build cannot safely migrate.
     state = peek_database_state(path)
@@ -1015,6 +1065,12 @@ def main() -> int:
             "Your data has not been modified.",
         )
         return 1
+    try:
+        _write_measurement_startup_marker("database_preflight_complete", path)
+    except (OSError, RuntimeError, ValueError) as exc:
+        LOGGER.exception("Could not publish database preflight marker")
+        QMessageBox.critical(None, "Atomic Lab startup error", str(exc))
+        return 1
     database = Database(path)
     try:
         database.migrate()
@@ -1024,13 +1080,53 @@ def main() -> int:
             raise RuntimeError(
                 "Database schema or migration metadata is not ready for startup."
             )
+        _write_measurement_startup_marker("database_initialized", path)
+        opened_marker = os.environ.get("ATOMIC_LAB_DB_OPENED_MARKER")
+        if opened_marker:
+            marker_path = Path(opened_marker)
+            with marker_path.open("x", encoding="utf-8") as marker_file:
+                marker = {
+                    "process_id": os.getpid(),
+                    "run_id": os.environ.get("ATOMIC_LAB_MEASUREMENT_RUN_ID"),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "resolved_database_path": str(database.path.resolve()),
+                    "initialization_stage": "database_initialized",
+                }
+                json.dump(marker, marker_file, sort_keys=True)
+                marker_file.write("\n")
+                marker_file.flush()
+                os.fsync(marker_file.fileno())
     except Exception as exc:
         QMessageBox.critical(None, "Atomic Lab database error", str(exc))
         _close_database_safely(database)
         return 1
+
+    # Check if performance instrumentation is enabled
+    enable_perf = os.environ.get("ATOMIC_LAB_PERF") == "1"
+    perf_collector = None
+    if enable_perf:
+        from atomic_lab.gui.perf_instrument import PerformanceCollector
+        perf_collector = PerformanceCollector()
+
     window = MainWindow(database, find_engine(), first_run=True)
     if hasattr(window, 'setWindowIcon'):
         window.setWindowIcon(app.windowIcon())
+
+    # Inject instrumentation if enabled
+    if enable_perf and perf_collector is not None:
+        window._perf_collector = perf_collector
+        perf_collector.activate()
+
+        # Inject independent paint trackers for each board widget
+        window.analysis_page.board_widget._perf_paint_tracker = perf_collector.paint_registry.get_tracker("analysis_board")
+        window.review_page.board._perf_paint_tracker = perf_collector.paint_registry.get_tracker("review_board")
+        window.training_page.board._perf_paint_tracker = perf_collector.paint_registry.get_tracker("training_board")
+
+        # Inject operation timer into pages
+        window.analysis_page._perf_operation_timer = perf_collector.operation_timer
+        window.explore_page._perf_operation_timer = perf_collector.operation_timer
+        window.training_page._perf_operation_timer = perf_collector.operation_timer
+
     window.show()
     # Surface an interrupted prior maintenance run before any worker rewinds it,
     # so the user is told their data is safe and the work will resume.
@@ -1039,7 +1135,81 @@ def main() -> int:
     # reconciliation start, on its own worker: a pre-v10 corpus is reconciled in
     # the background instead of blocking startup.
     window.start_background_maintenance()
+    if (
+        enable_perf
+        and perf_collector is not None
+        and os.environ.get("ATOMIC_LAB_IDLE_MEASUREMENT") == "1"
+    ):
+        measurement_timer = perf_collector.measurement_timer
+        measurement_timer.setParent(window)
+
+        def finish_idle_measurement() -> None:
+            perf_collector.stop_measurement_window()
+            idle_report_path = Path(
+                os.environ.get(
+                    "ATOMIC_LAB_IDLE_REPORT",
+                    Path.home() / "atomic-lab-idle-measurement.json",
+                )
+            )
+            if perf_collector.save_measurement_report(idle_report_path):
+                print(f"Idle measurement report saved to: {idle_report_path}")
+
+        def finish_idle_measurement_at_deadline() -> None:
+            remaining_ns = perf_collector.finish_measurement_window_if_due()
+            if remaining_ns > 0:
+                remaining_ms = max(1, (remaining_ns + 999_999) // 1_000_000)
+                measurement_timer.start(int(remaining_ms))
+                return
+            finish_idle_measurement()
+
+        measurement_timer.timeout.connect(finish_idle_measurement_at_deadline)
+
+        def confirm_readiness_and_start() -> None:
+            answer = QMessageBox.question(
+                window,
+                "Idle performance measurement",
+                "Wait until Atomic Lab has fully settled, then select Yes. "
+                "The 60-second measurement will finish automatically.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            deadline_ns = perf_collector.start_measurement_window()
+            clock_ns = perf_collector.measurement_window.clock_ns
+            remaining_ms = max(
+                1,
+                (deadline_ns - clock_ns() + 999_999) // 1_000_000,
+            )
+            measurement_timer.start(int(remaining_ms))
+
+        try:
+            readiness_delay_seconds = max(
+                0.0,
+                float(os.environ.get("ATOMIC_LAB_IDLE_READINESS_DELAY_SECONDS", "1")),
+            )
+        except ValueError:
+            readiness_delay_seconds = 10.0
+        QTimer.singleShot(
+            int(readiness_delay_seconds * 1000),
+            confirm_readiness_and_start,
+        )
     result = app.exec()
+
+    # Save performance report if instrumentation was enabled (best-effort)
+    if enable_perf and perf_collector is not None:
+        try:
+            report_path = Path(
+                os.environ.get(
+                    "ATOMIC_LAB_PERF_REPORT",
+                    Path.home() / "atomic-lab-perf-report.json",
+                )
+            )
+            if perf_collector.save_report(report_path):
+                print(f"Performance report saved to: {report_path}")
+        except Exception as e:
+            LOGGER.warning(f"Failed to save performance report: {e}")
+
     _close_database_safely(database)
     return result
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import chess
@@ -140,6 +140,8 @@ class ExplorePage(QWidget):
         self._backfill_timer = QTimer(self)
         self._backfill_timer.setSingleShot(True)
         self._backfill_timer.timeout.connect(self._run_backfill_batch)
+        # Optional performance instrumentation (set by MainWindow if enabled)
+        self._perf_operation_timer = None
         self._build_ui()
         self.board.navigation_requested.connect(self._navigate_history_action)
         self._sync_board()
@@ -1042,95 +1044,97 @@ class ExplorePage(QWidget):
 
     @Slot(object)
     def _query_done(self, result) -> None:
-        # Phase 10K.2: a completion callback must not update the interface once
-        # shutdown has started. There is no mandatory cleanup here, so returning
-        # early is safe.
-        if self._shutting_down:
-            return
-        if result is None:
-            return
-        (
-            token,
-            key,
-            summary,
-            moves,
-            games_page,
-            matching_count,
-            corpus,
-            readiness,
-            sources,
-            variants,
-        ) = result
-        if token != self._query_token or key != self._current_query_key:
-            return
-        self._query_is_current = True
-        self._loaded = True
-        self._loading = False
-        game_limit = int(self.games_to_check.currentData())
-        self._latest_moves = moves
-        self._show_summary(summary, game_limit)
-        self._show_moves(moves)
-        self._refresh_recommendation_arrows()
-        self._show_games(games_page.games, append=False)
-        self._latest_matching_count = matching_count
-        self.games_count_label.setText(
-            f"{matching_count:,} matching "
-            f"{'game' if matching_count == 1 else 'games'}"
-        )
-        self.games_empty_label.setVisible(matching_count == 0)
-        self.games_table.setVisible(matching_count > 0)
-        self.open_analysis_button.setEnabled(
-            bool(self.games_table.selectionModel().selectedRows())
-        )
-        self._show_sources(sources)
-        self._show_variants(variants)
-        if token != self._query_token:
-            return
-        self._next_cursor = games_page.next_cursor
-        self.next_games_button.setEnabled(self._next_cursor is not None)
-        game_count, position_count, indexed_plies = corpus
-        self.aggregate_label.setText(
-            f"Corpus {game_count:,} games · {position_count:,} positions"
-        )
-        self.aggregate_label.setToolTip(
-            f"{game_count:,} imported games · {position_count:,} indexed positions · "
-            f"{indexed_plies:,} indexed plies."
-        )
-        index_status, index_error = readiness
-        if index_status == "complete":
-            readiness_label = "INDEX READY"
-            readiness_object_name = "StatusBadgeGood"
-        elif index_error:
-            readiness_label = "INDEX ISSUE"
-            readiness_object_name = "StatusBadgeBad"
-        else:
-            readiness_label = "INDEXING"
-            readiness_object_name = "StatusBadge"
-        self.database_status_label.setText(
-            f"LOCAL CORPUS · {game_count:,} games · {readiness_label}"
-        )
-        self.database_status_label.setObjectName(readiness_object_name)
-        self.database_status_label.style().unpolish(self.database_status_label)
-        self.database_status_label.style().polish(self.database_status_label)
-        if index_error:
-            self.database_status_label.setToolTip(
-                f"Explorer index status: {index_status}. Skipped PGN details: {index_error}"
+        timer = self._perf_operation_timer
+        with timer.measure("explore._query_done") if timer is not None else nullcontext():
+            # Phase 10K.2: a completion callback must not update the interface once
+            # shutdown has started. There is no mandatory cleanup here, so returning
+            # early is safe.
+            if self._shutting_down:
+                return
+            if result is None:
+                return
+            (
+                token,
+                key,
+                summary,
+                moves,
+                games_page,
+                matching_count,
+                corpus,
+                readiness,
+                sources,
+                variants,
+            ) = result
+            if token != self._query_token or key != self._current_query_key:
+                return
+            self._query_is_current = True
+            self._loaded = True
+            self._loading = False
+            game_limit = int(self.games_to_check.currentData())
+            self._latest_moves = moves
+            self._show_summary(summary, game_limit)
+            self._show_moves(moves)
+            self._refresh_recommendation_arrows()
+            self._show_games(games_page.games, append=False)
+            self._latest_matching_count = matching_count
+            self.games_count_label.setText(
+                f"{matching_count:,} matching "
+                f"{'game' if matching_count == 1 else 'games'}"
             )
-        else:
-            self.database_status_label.setToolTip(
-                f"{game_count:,} imported games. Explorer index status: {index_status}."
+            self.games_empty_label.setVisible(matching_count == 0)
+            self.games_table.setVisible(matching_count > 0)
+            self.open_analysis_button.setEnabled(
+                bool(self.games_table.selectionModel().selectedRows())
             )
-        matched_noun = "game" if summary.matched_games == 1 else "games"
-        self.status_label.setText(
-            f"{summary.matched_games:,} matching {matched_noun} · "
-            f"{summary.selected_games:,} checked / {summary.eligible_games:,} eligible"
-        )
-        self.status_label.setToolTip(
-            f"{summary.matched_games:,} full filtered position matches; "
-            f"{summary.eligible_games:,} eligible games; "
-            f"{summary.selected_games:,} selected/checked; "
-            f"{summary.indexed_games:,} indexed/considered."
-        )
+            self._show_sources(sources)
+            self._show_variants(variants)
+            if token != self._query_token:
+                return
+            self._next_cursor = games_page.next_cursor
+            self.next_games_button.setEnabled(self._next_cursor is not None)
+            game_count, position_count, indexed_plies = corpus
+            self.aggregate_label.setText(
+                f"Corpus {game_count:,} games · {position_count:,} positions"
+            )
+            self.aggregate_label.setToolTip(
+                f"{game_count:,} imported games · {position_count:,} indexed positions · "
+                f"{indexed_plies:,} indexed plies."
+            )
+            index_status, index_error = readiness
+            if index_status == "complete":
+                readiness_label = "INDEX READY"
+                readiness_object_name = "StatusBadgeGood"
+            elif index_error:
+                readiness_label = "INDEX ISSUE"
+                readiness_object_name = "StatusBadgeBad"
+            else:
+                readiness_label = "INDEXING"
+                readiness_object_name = "StatusBadge"
+            self.database_status_label.setText(
+                f"LOCAL CORPUS · {game_count:,} games · {readiness_label}"
+            )
+            self.database_status_label.setObjectName(readiness_object_name)
+            self.database_status_label.style().unpolish(self.database_status_label)
+            self.database_status_label.style().polish(self.database_status_label)
+            if index_error:
+                self.database_status_label.setToolTip(
+                    f"Explorer index status: {index_status}. Skipped PGN details: {index_error}"
+                )
+            else:
+                self.database_status_label.setToolTip(
+                    f"{game_count:,} imported games. Explorer index status: {index_status}."
+                )
+            matched_noun = "game" if summary.matched_games == 1 else "games"
+            self.status_label.setText(
+                f"{summary.matched_games:,} matching {matched_noun} · "
+                f"{summary.selected_games:,} checked / {summary.eligible_games:,} eligible"
+            )
+            self.status_label.setToolTip(
+                f"{summary.matched_games:,} full filtered position matches; "
+                f"{summary.eligible_games:,} eligible games; "
+                f"{summary.selected_games:,} selected/checked; "
+                f"{summary.indexed_games:,} indexed/considered."
+            )
 
     def _show_sources(self, sources: tuple[str, ...]) -> None:
         self._show_filter_options(

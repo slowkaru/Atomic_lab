@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 
 import chess
@@ -142,6 +143,8 @@ class TrainingPage(QWidget):
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(75)
         self._poll_timer.timeout.connect(self._poll_analysis)
+        # Optional performance instrumentation (set by MainWindow if enabled)
+        self._perf_operation_timer = None
 
         self._build_ui()
         self._refresh_player_suggestions()
@@ -1299,31 +1302,33 @@ class TrainingPage(QWidget):
         self._poll_timer.start()
 
     def _poll_analysis(self) -> None:
-        if self._request is None:
+        timer = self._perf_operation_timer
+        with timer.measure("training._poll_analysis") if timer is not None else nullcontext():
+            if self._request is None:
+                self._poll_timer.stop()
+                return
+            if not self._request.future.done():
+                partial = self._request.get_partial()
+                if partial is not None and self.session is not None and partial.fen == self.session.fen():
+                    if partial.variations:
+                        score = score_to_white(partial.best_variation.score_white)
+                        self.evaluation_bar.set_score(score)
+                        self.eval_label.setText(f"Evaluation: {score / 100:+.2f} • Depth {partial.depth}…")
+                return
+            request = self._request
+            callback = self._request_callback
+            self._request = None
+            self._request_callback = None
             self._poll_timer.stop()
-            return
-        if not self._request.future.done():
-            partial = self._request.get_partial()
-            if partial is not None and self.session is not None and partial.fen == self.session.fen():
-                if partial.variations:
-                    score = score_to_white(partial.best_variation.score_white)
-                    self.evaluation_bar.set_score(score)
-                    self.eval_label.setText(f"Evaluation: {score / 100:+.2f} • Depth {partial.depth}…")
-            return
-        request = self._request
-        callback = self._request_callback
-        self._request = None
-        self._request_callback = None
-        self._poll_timer.stop()
-        try:
-            result = request.future.result()
-        except (AnalysisCancelled, EngineError):
-            return
-        except Exception as exc:
-            self.eval_label.setText(f"Engine error: {exc}")
-            return
-        if callback is not None:
-            callback(result)
+            try:
+                result = request.future.result()
+            except (AnalysisCancelled, EngineError):
+                return
+            except Exception as exc:
+                self.eval_label.setText(f"Engine error: {exc}")
+                return
+            if callback is not None:
+                callback(result)
 
     def _stop_engine_analysis(self) -> None:
         if self._request is not None and self.engine_service is not None:

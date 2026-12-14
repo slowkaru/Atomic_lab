@@ -82,6 +82,8 @@ class BoardWidget(QWidget):
         self._explosion_timer = QTimer(self)
         self._explosion_timer.setInterval(30)
         self._explosion_timer.timeout.connect(self._update_explosion)
+        # Optional performance instrumentation (set by MainWindow if enabled)
+        self._perf_paint_tracker = None
         # Kept just below the enforced 960x620 minimum window: the tallest board
         # page (Game Review, which carries an extra banner + summary row) needs the
         # board floor to be <=340 so its minimum height fits the window content
@@ -466,6 +468,17 @@ class BoardWidget(QWidget):
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, PIECE_GLYPHS[piece.symbol().lower()])
 
     def paintEvent(self, event) -> None:
+        tracker = self._perf_paint_tracker
+        if tracker is None:
+            self._paint_board(event)
+            return
+        tracker.paint_event_start()
+        try:
+            self._paint_board(event)
+        finally:
+            tracker.paint_event_end()
+
+    def _paint_board(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)

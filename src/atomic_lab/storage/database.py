@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import itertools
+import logging
 import os
 import sqlite3
 import threading
@@ -8,7 +9,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Mapping
 
 from atomic_lab.config import (
     BACKUP_DIRECTORY_NAME,
@@ -25,6 +26,35 @@ from atomic_lab.storage.write_coordinator import BoundedWriteQueue, WriteCoordin
 
 
 SCHEMA_VERSION = 13
+LOGGER = logging.getLogger(__name__)
+
+
+def validate_expected_database_path(path: str | Path) -> Path:
+    """Log the resolved database path and enforce the optional isolation guard."""
+    raw_path = os.fspath(path)
+
+    def normalized(value: str) -> str:
+        if value == ":memory:":
+            return value
+        expanded = os.path.expanduser(value)
+        return os.path.normcase(os.path.realpath(os.path.abspath(expanded)))
+
+    resolved = Path(normalized(raw_path)) if raw_path != ":memory:" else Path(raw_path)
+    LOGGER.info("Resolved database path: %s", resolved)
+    expected = os.environ.get("ATOMIC_LAB_EXPECTED_DB_PATH")
+    if expected is not None and normalized(expected) != normalized(raw_path):
+        expected_resolved = (
+            expected
+            if expected == ":memory:"
+            else os.path.normcase(
+                os.path.realpath(os.path.abspath(os.path.expanduser(expected)))
+            )
+        )
+        raise ValueError(
+            "database path guard rejected the resolved database path "
+            f"{resolved}; expected {expected_resolved}"
+        )
+    return resolved
 
 # Phase 10K.1: bounded wait for the shared-connection reader drain at close /
 # reopen.  Callers that need to retry (a GUI shutdown) may catch
@@ -197,6 +227,91 @@ _MAINTENANCE_COLUMNS = frozenset(
         "updated_at",
     }
 )
+# Essential Atomic Lab tables and the minimum columns each must hold in a v13
+# database. A restore refuses a database unless every table exists with at least
+# these columns; harmless *extra* columns are tolerated, so a healthy database is
+# never rejected over an additive change. The lists mirror the DDL and the
+# additive migrations that build the v13 schema (including the columns added by
+# later ``ALTER TABLE`` steps), and ``migration_maintenance`` is included because
+# the v13 migration state machine reads it on every open.
+_ESSENTIAL_SCHEMA: Mapping[str, tuple[str, ...]] = {
+    "games": (
+        "id",
+        "created_at",
+        "white",
+        "black",
+        "result",
+        "initial_fen",
+        "pgn",
+        "variant",
+        "source",
+    ),
+    "move_analyses": (
+        "id",
+        "game_id",
+        "ply",
+        "position_fen",
+        "move_uci",
+        "san",
+        "best_move",
+        "eval_before",
+        "eval_after",
+        "eval_loss",
+        "variations_json",
+        "explanation",
+        "classification",
+        "mistake_category",
+        "created_at",
+        "player_username",
+        "account_source",
+        "is_main_player",
+    ),
+    "quizzes": (
+        "id",
+        "created_at",
+        "mode",
+        "difficulty",
+        "source_move_id",
+        "position_fen",
+        "best_move",
+        "played_move",
+        "explanation",
+        "source_kind",
+        "source_position_id",
+        "player_color",
+        "source_white",
+        "source_black",
+        "source_result",
+        "san",
+        "engine_data",
+        "mistake_category",
+        "completed_at",
+        "puzzle_key",
+    ),
+    "quiz_attempts": (
+        "id",
+        "quiz_id",
+        "attempted_move",
+        "correct",
+        "score",
+        "created_at",
+        "eval_loss",
+        "classification",
+        "used_hint",
+    ),
+    "settings": ("key", "value", "updated_at"),
+    "explanation_cache": ("cache_key", "provider", "model", "response", "created_at"),
+    "migration_maintenance": tuple(sorted(_MAINTENANCE_COLUMNS)),
+}
+
+# The contract a restored database must satisfy: every essential table with its
+# minimum columns, plus the durable ``migration_maintenance`` singleton metadata
+# (``target_version`` = the current schema version).
+_REQUIRED_RESTORE_SCHEMA = backup_store.RequiredSchema(
+    tables=_ESSENTIAL_SCHEMA,
+    maintenance_version=SCHEMA_VERSION,
+)
+
 _USER_OBJECTS_SQL = "SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1"
 _MAINTENANCE_TABLE_SQL = (
     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'migration_maintenance' LIMIT 1"
@@ -339,6 +454,80 @@ class DatabaseState:
     version: int | None
     has_user_objects: bool
     bootstrap_marker: bool
+
+
+_PRIVATE_MIGRATION_CAPABILITY_SEAL = object()
+
+
+class _PrivateMigrationCapability:
+    """Opaque in-process capability bound to one validated private run.
+
+    Private attributes prevent accidental API bypasses, not malicious code
+    already executing in this Python process. The filesystem identity pins and
+    run-manifest validation are the actual migration boundary.
+    """
+
+    __slots__ = (
+        "_seal",
+        "run_id",
+        "canonical_path",
+        "volume_serial",
+        "file_id",
+        "sha256",
+        "staging_root",
+        "original_path",
+        "verify_identity",
+    )
+
+    def __init__(
+        self,
+        seal: object,
+        *,
+        run_id: str,
+        canonical_path: str,
+        volume_serial: int,
+        file_id: str,
+        sha256: str,
+        staging_root: str,
+        original_path: str,
+        verify_identity,
+    ) -> None:
+        if seal is not _PRIVATE_MIGRATION_CAPABILITY_SEAL:
+            raise TypeError("private migration capabilities are internally issued")
+        self._seal = seal
+        self.run_id = run_id
+        self.canonical_path = canonical_path
+        self.volume_serial = volume_serial
+        self.file_id = file_id
+        self.sha256 = sha256
+        self.staging_root = staging_root
+        self.original_path = original_path
+        self.verify_identity = verify_identity
+
+
+def _issue_private_migration_capability(
+    *,
+    run_id: str,
+    canonical_path: str,
+    volume_serial: int,
+    file_id: str,
+    sha256: str,
+    staging_root: str,
+    original_path: str,
+    verify_identity,
+) -> _PrivateMigrationCapability:
+    """Issue a one-run capability to the validated private migration path."""
+    return _PrivateMigrationCapability(
+        _PRIVATE_MIGRATION_CAPABILITY_SEAL,
+        run_id=run_id,
+        canonical_path=canonical_path,
+        volume_serial=volume_serial,
+        file_id=file_id,
+        sha256=sha256,
+        staging_root=staging_root,
+        original_path=original_path,
+        verify_identity=verify_identity,
+    )
 
 
 @dataclass(frozen=True)
@@ -515,13 +704,27 @@ def _split_statements(script: str) -> list[str]:
 
 
 class Database:
-    def __init__(self, path: str | Path, *, _allow_unprotected_upgrade: bool = False) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        _allow_unprotected_upgrade: bool = False,
+        _defer_private_connection: bool = False,
+        _private_migration_capability: _PrivateMigrationCapability | None = None,
+    ) -> None:
         # Refuse to start on a runtime whose ``sqlite3`` is not built in
         # serialized mode before any handle is opened (Phase 10J.3).
         _require_serialized_sqlite()
+        validate_expected_database_path(path)
         self.path = Path(path)
         self._allow_unprotected_upgrade = _allow_unprotected_upgrade
-        if str(path) != ":memory:":
+        self._defer_private_connection = bool(_defer_private_connection)
+        self._private_migration_capability = _private_migration_capability
+        if self._defer_private_connection and _private_migration_capability is None:
+            raise TypeError("deferred database initialization requires a migration capability")
+        if not self._defer_private_connection and _private_migration_capability is not None:
+            raise TypeError("migration capabilities are accepted only for deferred initialization")
+        if str(path) != ":memory:" and not self._defer_private_connection:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         # The shared GUI connection, published only through
@@ -588,16 +791,90 @@ class Database:
         # mutex is). Recorded in ``migration_maintenance.owner`` while the
         # cross-process mutex is held for an exclusive operation.
         self._maintenance_run_id: str | None = None
-        if str(path) != ":memory:":
+        if str(path) != ":memory:" and not self._defer_private_connection:
             # Compatibility is checked before any writable handle exists and
             # before WAL is enabled, so a refused upgrade leaves the database
             # file completely untouched.
             self._assert_open_compatible(
-                self.peek_database_state(self.path), allow=_allow_unprotected_upgrade
+                self.peek_database_state(self.path),
+                allow=_allow_unprotected_upgrade,
             )
-        self._open_shared_connection()
+        if not self._defer_private_connection:
+            self._open_shared_connection()
 
-    def _open_shared_connection(self) -> None:
+    def initialize_private_migration(
+        self,
+        capability: _PrivateMigrationCapability,
+    ) -> None:
+        """Initialize SQLite only after private-run ownership has been acquired."""
+        self._validate_private_migration_capability(capability)
+        if self._connection is not None:
+            raise RuntimeError("private migration database is already initialized")
+        capability.verify_identity()
+        state = self.peek_database_state(self.path)
+        self._assert_open_compatible(state, allow=True)
+        capability.verify_identity()
+        self._open_shared_connection(private_migration=True)
+
+    def _validate_private_migration_capability(
+        self,
+        capability: _PrivateMigrationCapability,
+    ) -> None:
+        if (
+            not self._defer_private_connection
+            or capability is not self._private_migration_capability
+            or capability._seal is not _PRIVATE_MIGRATION_CAPABILITY_SEAL
+        ):
+            raise ProtectedUpgradeRequired("private migration capability is invalid")
+        actual = os.path.normcase(os.path.realpath(os.path.abspath(self.path)))
+        expected = os.path.normcase(
+            os.path.realpath(os.path.abspath(capability.canonical_path))
+        )
+        if actual != expected:
+            raise ProtectedUpgradeRequired(
+                "private migration capability is bound to another database path"
+            )
+        if os.path.normcase(actual) == os.path.normcase(
+            os.path.realpath(os.path.abspath(capability.original_path))
+        ):
+            raise ProtectedUpgradeRequired(
+                "private migration capability cannot authorize the original database"
+            )
+        staging_root = os.path.normcase(
+            os.path.realpath(os.path.abspath(capability.staging_root))
+        )
+        try:
+            if os.path.commonpath((actual, staging_root)) != staging_root:
+                raise ProtectedUpgradeRequired(
+                    "private migration capability is bound to another staging root"
+                )
+        except ValueError as exc:
+            raise ProtectedUpgradeRequired(
+                "private migration capability staging root is invalid"
+            ) from exc
+        identity = capability.verify_identity()
+        if (
+            int(identity.get("volume_serial", capability.volume_serial))
+            != capability.volume_serial
+            or str(identity.get("file_id", capability.file_id)).upper()
+            != capability.file_id.upper()
+            or str(identity.get("sha256", capability.sha256)).upper()
+            != capability.sha256.upper()
+        ):
+            raise ProtectedUpgradeRequired(
+                "private migration capability file identity does not match"
+            )
+
+    def close_private_connection(self) -> None:
+        """Close the deferred migration connection while its owner scope is held."""
+        connection = self._connection
+        if connection is None:
+            return
+        with self._lock:
+            connection.close()
+            self._connection = None
+
+    def _open_shared_connection(self, *, private_migration: bool = False) -> None:
         """Open the shared GUI-thread connection.
 
         Kept in one place so a safe restoration can reopen it after the file has
@@ -617,7 +894,7 @@ class Database:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys = ON")
             connection.execute("PRAGMA busy_timeout = 5000")
-            if str(self.path) != ":memory:":
+            if str(self.path) != ":memory:" and not private_migration:
                 connection.execute("PRAGMA journal_mode = WAL")
         except BaseException:
             self._close_quietly(connection)
@@ -1083,10 +1360,49 @@ class Database:
                 # it never rewrites the whole corpus in one migration transaction.
                 # ``migrate`` only establishes the durable coverage state and
                 # returns: the batched pass itself runs off the startup path on
-                # the maintenance worker (see :meth:`drive_coverage_reconciliation`),
-                # so startup never blocks on a large corpus. A fresh install and an
-                # already-reconciled database are left untouched.
+                # the maintenance worker.
                 self._establish_coverage_reconciliation()
+
+    def _migrate_v9_through_v13_locked(self) -> None:
+        """Run the shared v9-v13 migration steps while maintenance owns the run.
+
+        This is internal migration logic for the private, run-authorized
+        entrypoint and the public migration front door. It intentionally has no
+        override parameter: callers must already hold :meth:`maintenance_ownership`
+        and supply the run protection required for existing databases.
+        """
+        self._assert_shared_connection_usable()
+        capability = self._private_migration_capability
+        if capability is not None:
+            capability.verify_identity()
+        for version, step in self._migration_steps():
+            if version >= 9:
+                if capability is not None:
+                    capability.verify_identity()
+                self._run_migration_step(version, step)
+                if capability is not None:
+                    capability.verify_identity()
+
+        # Idempotent hot-fix index, kept unconditional (as it always has been)
+        # so it exists after any startup.
+        if capability is not None:
+            capability.verify_identity()
+        with self._explicit_transaction():
+            self._execute_script(
+                """
+                CREATE INDEX IF NOT EXISTS idx_imported_games_analyzed_game_id
+                ON imported_games(analyzed_game_id);
+                """
+            )
+        if capability is not None:
+            capability.verify_identity()
+        if self.schema_version() >= SCHEMA_VERSION:
+            if capability is not None:
+                capability.verify_identity()
+            self._validate_maintenance_metadata()
+            self._establish_coverage_reconciliation()
+            if capability is not None:
+                capability.verify_identity()
 
     def _apply_base_transaction(self) -> None:
         """Base schema (version 1), decided under the write lock, in its own transaction.
@@ -3049,24 +3365,16 @@ class Database:
         except sqlite3.DatabaseError:
             pass
 
-    def _ensure_maintenance_backup(
-        self, operation: str, *, source: sqlite3.Connection | None = None
-    ) -> "backup_store.BackupMetadata | None":
-        """Create, verify and publish a backup before a risky operation.
+    def _prepare_maintenance_backup(self, operation: str) -> tuple[Path, Path] | None:
+        """Resolve the backup destination for a risky operation, or ``None``.
 
-        The snapshot is taken with SQLite's Online Backup API while the caller
-        holds the maintenance lease and the cross-process mutex, so it is a
-        consistent point-in-time copy with no writer mid-flight. It is written
-        to a temporary file, integrity-checked, and only then published
-        atomically; the original database is never touched.
-
-        Returns ``None`` when there is nothing to protect (``:memory:`` or a
-        database with no user content), otherwise the published backup's
-        metadata. Raises :class:`~atomic_lab.storage.backup.BackupError` when the
-        database holds content but the backup cannot be admitted, created or
-        verified - the caller must then abort the risky operation, so a failed
-        backup can never be followed by an unprotected migration or index
-        publication.
+        Shared admission front-door: returns ``None`` when there is nothing to
+        protect (``:memory:`` or a database with no user content), otherwise the
+        ``(backup_dir, destination)`` a backup should be written to. The
+        destination name is unique, so an existing backup is never overwritten.
+        Runs the disk-space admission, which raises
+        :class:`~atomic_lab.storage.backup.BackupError` when the volume cannot
+        hold the backup.
         """
         backup_dir = self.backup_dir
         if backup_dir is None or not self._database_needs_backup():
@@ -3079,6 +3387,43 @@ class Database:
             operation=f"{operation} backup",
         )
         destination = backup_store.new_backup_path(backup_dir, operation)
+        return backup_dir, destination
+
+    def _ensure_maintenance_backup(
+        self, operation: str, *, source: sqlite3.Connection | None = None
+    ) -> "backup_store.BackupMetadata | None":
+        """Create, verify and publish a protective backup *inside* the lease.
+
+        Used by the pre-DDL callers - :meth:`migrate`,
+        :meth:`build_shadow_explorer_index`, :meth:`publish_shadow_explorer_index`
+        - which each take the maintenance ownership *and then run a
+        schema-changing or otherwise destructive operation in the very same
+        lease*. For these the snapshot, the expensive integrity verification and
+        the publication all stay inside that one lease (via
+        :func:`~atomic_lab.storage.backup.create_verified_backup`), so no writer
+        can interleave between the protective snapshot and the destructive
+        operation it protects: releasing the lease to verify off-lease would
+        reopen exactly that window, which is why the pre-DDL boundary is left
+        unchanged.
+
+        The snapshot is taken with SQLite's Online Backup API while the caller
+        holds the lease and the cross-process mutex, so it is a consistent
+        point-in-time copy with no writer mid-flight; it is written to a
+        temporary file, integrity-checked, and only then published atomically.
+        The original database is never touched.
+
+        Returns ``None`` when there is nothing to protect (``:memory:`` or a
+        database with no user content), otherwise the published backup's
+        metadata. Raises :class:`~atomic_lab.storage.backup.BackupError` when the
+        database holds content but the backup cannot be admitted, created or
+        verified - the caller must then abort the risky operation, so a failed
+        backup can never be followed by an unprotected migration or index
+        publication.
+        """
+        prepared = self._prepare_maintenance_backup(operation)
+        if prepared is None:
+            return None
+        _backup_dir, destination = prepared
         metadata = backup_store.create_verified_backup(
             source if source is not None else self._connection,
             destination,
@@ -3093,13 +3438,72 @@ class Database:
     ) -> "backup_store.BackupMetadata | None":
         """Create a verified backup of this database, coordinated with owners.
 
-        Takes the in-process maintenance lease and the cross-process mutex so
-        the snapshot is consistent and no application write is mid-flight. The
-        backup is admitted, verified and published atomically (Phase 8).
+        Takes the in-process maintenance lease and the cross-process mutex only
+        for *snapshot creation*: the consistent point-in-time copy is captured
+        and consolidated (made self-contained, all snapshot connections closed,
+        no dependence on live WAL/journal state) under the lease and mutex, which
+        are then released. The expensive full ``integrity_check``, the strict
+        file flush, the atomic publication and the metadata write then run
+        *after* the lease is released, against the private snapshot only - so the
+        maintenance lease is held for a much shorter time and ordinary database
+        writes can proceed while the integrity check runs, without altering the
+        snapshot being verified.
+
+        The backup is admitted (Phase 8 disk-space admission) before the
+        snapshot, and is only ever reported as verified once every required check
+        has passed. On any failure nothing is published as a verified backup and
+        no lease, mutex or temporary file is leaked.
+
+        Group 4R: the :class:`~atomic_lab.storage.backup.StagedBackup` reference
+        is held in a local across the *whole* maintenance lease and cross-process
+        ownership context. Phase A may succeed and then exiting either context may
+        raise - notably a cross-process mutex release failure, which surfaces as
+        :class:`~atomic_lab.storage.process_lock.ProcessLockReleaseError` from the
+        ownership context - in which case control must never reach Phase B. The
+        already-produced snapshot is then removed strictly (its main file and
+        every sidecar), the release failure is preserved as primary and the
+        cleanup diagnostics are attached to it as a note. The lease and the mutex
+        are never released a second time merely because cleanup is required.
         """
-        with self._writes.maintenance_lease():
-            with self._cross_process_owned(CROSS_PROCESS_WRITE_TIMEOUT):
-                return self._ensure_maintenance_backup(operation)
+        staged: "backup_store.StagedBackup | None" = None
+        try:
+            with self._writes.maintenance_lease():
+                with self._cross_process_owned(CROSS_PROCESS_WRITE_TIMEOUT):
+                    prepared = self._prepare_maintenance_backup(operation)
+                    if prepared is None:
+                        return None
+                    _backup_dir, destination = prepared
+                    # Phase A: consistent snapshot + consolidation, under the
+                    # lease. The returned reference outlives both contexts below.
+                    staged = backup_store.stage_verified_backup(
+                        self._connection, destination, operation=operation
+                    )
+        except BaseException as exc:
+            # Phase A succeeded but exiting the lease or the cross-process
+            # ownership context failed (e.g. a mutex release failure), so Phase B
+            # is never entered. Strictly remove the staged snapshot - a failure
+            # here is attached to ``exc`` as a note, never substituted for it -
+            # and re-raise the original failure. No lease or mutex is released
+            # again on this path.
+            if staged is not None:
+                backup_store.discard_staged_snapshot_on_failure(staged.temp, exc)
+            raise
+        # Phase B: the lease and the cross-process mutex were released cleanly.
+        # The staged snapshot is self-contained, so the expensive integrity
+        # verification runs on it alone; live writes may now proceed. An explicit
+        # check, not an ``assert`` (which ``-O`` would strip): the only way to
+        # reach here without a staged snapshot is a broken invariant, and a
+        # stripped assert would then surface as a confusing ``NoneType`` error
+        # instead of a clear, fail-closed diagnostic.
+        if staged is None:
+            raise RuntimeError(
+                "routine maintenance backup reached publication without a staged "
+                "snapshot; Phase A did not run"
+            )
+        metadata = backup_store.publish_staged_backup(staged)
+        self._record_maintenance_backup(metadata)
+        self.prune_maintenance_backups(protect=(destination,))
+        return metadata
 
     def list_maintenance_backups(self) -> list[Path]:
         """Every verified backup for this database, newest first."""
@@ -3128,14 +3532,22 @@ class Database:
         )
 
     def restore_from_backup(
-        self, backup_path: str | Path, *, expected_schema_version: int | None = None
+        self, backup_path: str | Path, *, expected_schema_version: int | None = SCHEMA_VERSION
     ) -> "backup_store.BackupMetadata":
         """Replace this database with ``backup_path``, safely (Phase 8).
 
         The current production database is preserved until the restored file is
         proven valid:
 
-        * the backup is fully validated *before* the current database is touched;
+        * the backup is fully validated *before* the current database is touched,
+          including its schema version (exactly :data:`SCHEMA_VERSION`, which
+          defaults in), every essential Atomic Lab table with its required
+          columns, and the durable ``migration_maintenance`` metadata, so a
+          v12/v14, foreign or structurally malformed database is rejected rather
+          than silently accepted; an incompatible database is never migrated on
+          restore;
+        * disk-space admission runs before any file is touched, so a restore that
+          cannot also keep a rollback copy never begins;
         * the in-process maintenance lease and the cross-process mutex are held
           for the whole replacement, so no application write - in this process
           or another - can run during it;
@@ -3151,6 +3563,18 @@ class Database:
           lingers on the replaced file and a previously unusable handle is
           cleared only once the replacement has opened successfully.
 
+        Quiescence (ALPHA-11): before the lease is taken, independent connections
+        whose physical close previously failed are retried via
+        :meth:`cleanup_unresolved_connections`; if any handle remains unresolved
+        the restore aborts, because it may still be using the target. Every
+        connection that can use the live target is then excluded: registered
+        ``shared_read`` / ``read_connection`` / ``write_connection`` leases are
+        drained (the reader gate stays closed through the replacement) and
+        in-process writers are excluded by the maintenance lease. The validation
+        and re-verification inside :func:`backup_store.restore_backup_file`
+        address the *backup* file and the freshly replaced target respectively,
+        never the live pre-restore target, so neither needs reader tracking.
+
         Returns the restored database's metadata (with its schema version).
         """
         if self._process_lock is None:
@@ -3158,6 +3582,17 @@ class Database:
         backup_path = Path(backup_path)
         if not backup_path.exists():
             raise backup_store.BackupError(f"backup not found: {backup_path}")
+        # Phase 10K.4 / ALPHA-11: retry independent handles whose close failed
+        # and refuse to replace the target while any may still be using it.
+        # Runs before the lease so a leaked handle is reported instead of
+        # silently starving the reader drain below.
+        remaining = self.cleanup_unresolved_connections()
+        if remaining:
+            raise SharedReadersBusy(
+                f"{remaining} independent database connection(s) could not be "
+                "closed; refusing to replace the database while a handle may "
+                "still be in use"
+            )
         with self._writes.maintenance_lease():
             # Recover any interrupted phase first, then hold the mutex for the
             # whole replacement; the durable owner row is not rewritten here
@@ -3184,6 +3619,7 @@ class Database:
                             backup_path,
                             self.path,
                             expected_schema_version=expected_schema_version,
+                            required_schema=_REQUIRED_RESTORE_SCHEMA,
                         )
                     except BaseException as exc:
                         restore_error = exc
@@ -3231,6 +3667,14 @@ class Database:
         ``WAIT_ABANDONED`` (see :meth:`_cross_process_owned`).
         """
         with self._writes.maintenance_lease(cancel_event=cancel_event) as cancel:
+            if self._defer_private_connection and self._connection is None:
+                if self._process_lock is None:
+                    raise RuntimeError(
+                        "private migration requires a file-backed process mutex"
+                    )
+                with self._process_lock.hold(timeout):
+                    yield cancel
+                return
             with self._cross_process_owned(timeout) as recovery:
                 self._record_maintenance_owner(recovery=recovery)
                 try:
