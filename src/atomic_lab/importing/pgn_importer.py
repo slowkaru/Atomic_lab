@@ -19,7 +19,11 @@ from atomic_lab.config import (
 )
 from atomic_lab.storage.backup import BackupError, check_import_admission
 from atomic_lab.storage.database import Database
-from atomic_lab.storage.repositories import ImportJobRecord, ImportRepository
+from atomic_lab.storage.repositories import (
+    ImportJobRecord,
+    ImportRepository,
+    LichessChunkClaim,
+)
 
 
 class PGNImportError(RuntimeError):
@@ -194,6 +198,7 @@ def store_pgn_text(
     source_game_id: str | None = None,
     extra_headers: dict[str, str] | None = None,
     bump_generation: bool = True,
+    chunk_claim: LichessChunkClaim | None = None,
 ) -> tuple[bool, int]:
     """Import a single PGN from any source through the shared parser.
 
@@ -206,14 +211,22 @@ def store_pgn_text(
     ``bump_generation`` is disabled by bulk importers, which invalidate the
     Explorer caches once per batch rather than once per stored game.
     """
-    from atomic_lab.review.pgn import PGNError, parse_pgn
+    from atomic_lab.review.pgn import PGNError, PGNFilteredError, parse_pgn
 
     try:
         parsed = parse_pgn(pgn_text)
+    except PGNFilteredError:
+        if chunk_claim is not None:
+            repository.record_filtered_lichess_game(chunk_claim)
+        return False, 0
     except PGNError:
         # Non-Atomic or invalid PGN: skip it, never silently reinterpret.
+        if chunk_claim is not None:
+            repository.record_invalid_lichess_game(chunk_claim)
         return False, 0
     if not parsed.session.records:
+        if chunk_claim is not None:
+            repository.record_filtered_lichess_game(chunk_claim)
         return False, 0
 
     headers = dict(parsed.headers)
@@ -246,6 +259,7 @@ def store_pgn_text(
         site=headers.get("Site"),
         date_played=headers.get("UTCDate") or headers.get("Date"),
         bump_generation=bump_generation,
+        chunk_claim=chunk_claim,
     )
     return (game_id is not None), added
 
@@ -258,6 +272,7 @@ def store_atomic_game(
     source_kind: str,
     source_game_id: str | None = None,
     bump_generation: bool = True,
+    chunk_claim: LichessChunkClaim | None = None,
 ) -> tuple[bool, int]:
     """Backward-compatible wrapper that stores an in-memory game.
 
@@ -272,6 +287,7 @@ def store_atomic_game(
         source_game_id=source_game_id,
         extra_headers=dict(game.headers),
         bump_generation=bump_generation,
+        chunk_claim=chunk_claim,
     )
 
 
