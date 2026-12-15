@@ -221,6 +221,29 @@ class ExplorePage(QWidget):
         self.variant_filter = QComboBox()
         self.variant_filter.addItem("All variants", "")
         self.variant_filter.setMinimumWidth(108)
+        self.min_elo_filter = QLineEdit()
+        self.min_elo_filter.setPlaceholderText("Min Elo")
+        self.min_elo_filter.setAccessibleName("Minimum Elo")
+        self.min_elo_filter.setClearButtonEnabled(True)
+        self.max_elo_filter = QLineEdit()
+        self.max_elo_filter.setPlaceholderText("Max Elo")
+        self.max_elo_filter.setAccessibleName("Maximum Elo")
+        self.max_elo_filter.setClearButtonEnabled(True)
+        self.elo_scope_filter = QComboBox()
+        self.elo_scope_filter.addItem("Either player", "either")
+        self.elo_scope_filter.addItem("White", "white")
+        self.elo_scope_filter.addItem("Black", "black")
+        self.elo_scope_filter.addItem("Both players", "both")
+        self.elo_scope_filter.setAccessibleName("Elo rating scope")
+        self.rating_error_label = QLabel()
+        self.rating_error_label.setObjectName("StatusBadgeBad")
+        self.rating_error_label.setWordWrap(True)
+        self.rating_error_label.hide()
+        self.min_elo_filter.setToolTip("Inclusive minimum Elo. Leave blank for no minimum.")
+        self.max_elo_filter.setToolTip("Inclusive maximum Elo. Leave blank for no maximum.")
+        self.elo_scope_filter.setToolTip(
+            "Choose whether either rating, a specific color, or both players must be in range."
+        )
         self.source_filter.setToolTip("Filter by import source or platform.")
         self.result_filter.setToolTip("Filter by game result.")
         self.variant_filter.setToolTip("Filter by the imported game's variant.")
@@ -253,7 +276,7 @@ class ExplorePage(QWidget):
         self.clear_filters_button = QPushButton("Clear")
         self.clear_filters_button.setObjectName("GhostButton")
         self.clear_filters_button.setToolTip(
-            "Clear player, opponent, date, result, variant, and platform filters."
+            "Clear player, opponent, Elo, date, result, variant, and platform filters."
         )
         date_row.addWidget(self.fen_edit, 1)
         date_row.addWidget(self.load_fen_button)
@@ -590,6 +613,9 @@ class ExplorePage(QWidget):
         self.source_filter.currentIndexChanged.connect(self._schedule_refresh)
         self.result_filter.currentIndexChanged.connect(self._schedule_refresh)
         self.variant_filter.currentIndexChanged.connect(self._schedule_refresh)
+        self.min_elo_filter.textChanged.connect(self._schedule_refresh)
+        self.max_elo_filter.textChanged.connect(self._schedule_refresh)
+        self.elo_scope_filter.currentIndexChanged.connect(self._schedule_refresh)
         self.date_from_enabled.toggled.connect(self.date_from_filter.setEnabled)
         self.date_to_enabled.toggled.connect(self.date_to_filter.setEnabled)
         self.date_from_enabled.toggled.connect(self._schedule_refresh)
@@ -677,6 +703,21 @@ class ExplorePage(QWidget):
         date_layout.addWidget(self.date_to_filter, 1, 1)
         date_layout.setColumnStretch(1, 1)
 
+        elo_controls = QWidget(filter_toolbar)
+        elo_layout = QVBoxLayout(elo_controls)
+        elo_layout.setContentsMargins(0, 0, 0, 0)
+        elo_layout.setSpacing(2)
+        elo_inputs = QHBoxLayout()
+        elo_inputs.setContentsMargins(0, 0, 0, 0)
+        elo_inputs.setSpacing(4)
+        self.min_elo_filter.setMaximumWidth(78)
+        self.max_elo_filter.setMaximumWidth(78)
+        elo_inputs.addWidget(self.min_elo_filter)
+        elo_inputs.addWidget(self.max_elo_filter)
+        elo_inputs.addWidget(self.elo_scope_filter, 1)
+        elo_layout.addLayout(elo_inputs)
+        elo_layout.addWidget(self.rating_error_label)
+
         limit_group = QWidget(filter_toolbar)
         limit_layout = QHBoxLayout(limit_group)
         limit_layout.setContentsMargins(0, 0, 0, 0)
@@ -698,6 +739,7 @@ class ExplorePage(QWidget):
             field("Player", self.player_filter, 135),
             field("Opponent", self.opponent_filter, 135),
             field("Date range", date_controls, 220),
+            field("Elo ratings", elo_controls, 235),
             field("Result", self.result_filter, 105),
             field("Variant", self.variant_filter, 110),
             field("Platform", self.source_filter, 110),
@@ -868,6 +910,9 @@ class ExplorePage(QWidget):
                 else ""
             ),
             variant=str(self.variant_filter.currentData() or ""),
+            min_elo=self.min_elo_filter.text(),
+            max_elo=self.max_elo_filter.text(),
+            elo_scope=str(self.elo_scope_filter.currentData() or ""),
         )
 
     def _clear_filters(self) -> None:
@@ -877,6 +922,9 @@ class ExplorePage(QWidget):
             self.source_filter,
             self.result_filter,
             self.variant_filter,
+            self.min_elo_filter,
+            self.max_elo_filter,
+            self.elo_scope_filter,
             self.date_from_enabled,
             self.date_to_enabled,
         )
@@ -887,6 +935,9 @@ class ExplorePage(QWidget):
         self.source_filter.setCurrentIndex(0)
         self.result_filter.setCurrentIndex(0)
         self.variant_filter.setCurrentIndex(0)
+        self.min_elo_filter.clear()
+        self.max_elo_filter.clear()
+        self.elo_scope_filter.setCurrentIndex(0)
         self.date_from_enabled.setChecked(False)
         self.date_to_enabled.setChecked(False)
         for control in controls:
@@ -917,12 +968,39 @@ class ExplorePage(QWidget):
         self.next_games_button.setEnabled(False)
         self.open_analysis_button.setEnabled(False)
         self._refresh_recommendation_arrows()
+        try:
+            ExplorerRepository.validate_elo_filters(self._filters())
+        except ValueError as exc:
+            self._debounce.stop()
+            self._show_invalid_elo_filter(str(exc))
+            return
+        self.rating_error_label.clear()
+        self.rating_error_label.hide()
         self.status_label.setText("Updating Explorer results…")
         if immediate:
             self._debounce.stop()
             self._start_query()
         else:
             self._debounce.start()
+
+    def _show_invalid_elo_filter(self, message: str) -> None:
+        self._query_is_current = False
+        self._loading = False
+        self._next_cursor = None
+        self._latest_moves = ()
+        self._latest_matching_count = 0
+        self.rating_error_label.setText(message)
+        self.rating_error_label.show()
+        self.summary_label.setText("Elo filter is invalid; no results are available.")
+        self.move_table.setRowCount(0)
+        self.games_table.setRowCount(0)
+        self.games_table.hide()
+        self.games_empty_label.hide()
+        self.games_count_label.setText("Unavailable (invalid Elo filter)")
+        self.next_games_button.setEnabled(False)
+        self.open_analysis_button.setEnabled(False)
+        self._refresh_recommendation_arrows()
+        self.status_label.setText(f"Invalid Elo filter: {message}")
 
     @contextmanager
     def _explorer_read_scope(self, cancel_event: threading.Event):
@@ -955,6 +1033,11 @@ class ExplorePage(QWidget):
         token = self._query_token
         key = self._current_query_key
         filters = self._filters()
+        try:
+            ExplorerRepository.validate_elo_filters(filters)
+        except ValueError as exc:
+            self._show_invalid_elo_filter(str(exc))
+            return
         game_limit = int(self.games_to_check.currentData())
         cancel_event = threading.Event()
         self._query_cancel = cancel_event

@@ -21,6 +21,9 @@ class ExplorerFilters:
     date_to: str = ""
     variant: str = ""
     opponent: str = ""
+    min_elo: str = ""
+    max_elo: str = ""
+    elo_scope: str = "either"
 
 
 @dataclass(frozen=True)
@@ -153,6 +156,24 @@ class ExplorerRepository:
                 self._cache.popitem(last=False)
 
     @staticmethod
+    def _normalized_elo_bound(value: str | None, label: str) -> str | None:
+        if value == "":
+            return None
+        if not isinstance(value, str) or not value.isascii() or not value.isdigit():
+            raise ValueError(f"{label} Elo must be a non-negative whole number.")
+        return value.lstrip("0") or "0"
+
+    @classmethod
+    def validate_elo_filters(cls, filters: ExplorerFilters) -> None:
+        minimum = cls._normalized_elo_bound(filters.min_elo, "Minimum")
+        maximum = cls._normalized_elo_bound(filters.max_elo, "Maximum")
+        if filters.elo_scope not in {"either", "white", "black", "both"}:
+            raise ValueError("Choose Either player, White, Black, or Both players.")
+        if minimum is not None and maximum is not None:
+            if (len(minimum), minimum) > (len(maximum), maximum):
+                raise ValueError("Minimum Elo cannot be greater than maximum Elo.")
+
+    @staticmethod
     def _filter_sql(filters: ExplorerFilters) -> tuple[str, tuple[object, ...]]:
         clauses: list[str] = []
         params: list[object] = []
@@ -199,6 +220,47 @@ class ExplorerRepository:
         if filters.variant.strip():
             clauses.append("g.variant = ?")
             params.append(filters.variant.strip())
+        ExplorerRepository.validate_elo_filters(filters)
+        minimum = ExplorerRepository._normalized_elo_bound(filters.min_elo, "Minimum")
+        maximum = ExplorerRepository._normalized_elo_bound(filters.max_elo, "Maximum")
+        if minimum is not None or maximum is not None:
+            def rating_matches(column: str) -> str:
+                clauses_for_rating = [
+                    f"(typeof({column}) = 'text' AND {column} <> '' "
+                    f"AND {column} NOT GLOB '*[^0-9]*')"
+                ]
+                normalized = (
+                    f"(CASE WHEN ltrim({column}, '0') = '' THEN '0' "
+                    f"ELSE ltrim({column}, '0') END)"
+                )
+                if minimum is not None:
+                    clauses_for_rating.append(
+                        f"(length({normalized}) > ? OR "
+                        f"(length({normalized}) = ? AND {normalized} >= ? COLLATE BINARY))"
+                    )
+                    params.extend((len(minimum), len(minimum), minimum))
+                if maximum is not None:
+                    clauses_for_rating.append(
+                        f"(length({normalized}) < ? OR "
+                        f"(length({normalized}) = ? AND {normalized} <= ? COLLATE BINARY))"
+                    )
+                    params.extend((len(maximum), len(maximum), maximum))
+                return "(" + " AND ".join(clauses_for_rating) + ")"
+
+            if filters.elo_scope == "white":
+                clauses.append(rating_matches("g.white_elo"))
+            elif filters.elo_scope == "black":
+                clauses.append(rating_matches("g.black_elo"))
+            elif filters.elo_scope == "both":
+                clauses.append(
+                    f"({rating_matches('g.white_elo')} AND "
+                    f"{rating_matches('g.black_elo')})"
+                )
+            else:
+                clauses.append(
+                    f"({rating_matches('g.white_elo')} OR "
+                    f"{rating_matches('g.black_elo')})"
+                )
         return (" AND " + " AND ".join(clauses) if clauses else "", tuple(params))
 
     @staticmethod

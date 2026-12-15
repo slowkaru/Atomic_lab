@@ -201,6 +201,10 @@ def test_explorer_queries_use_an_isolated_worker_thread_connection(
     with Database(tmp_path / "explorer-isolation.db") as database:
         database.migrate()
         _import_game(database)
+        database.connection.execute(
+            "UPDATE imported_games SET white_elo = '1500' WHERE white = 'Alice'"
+        )
+        database.connection.commit()
 
         main_thread = threading.get_ident()
         connection_threads: list[int] = []
@@ -229,6 +233,7 @@ def test_explorer_queries_use_an_isolated_worker_thread_connection(
                     "thread": threading.get_ident(),
                     "connection": connection,
                     "query_only": query_only,
+                    "filters": filters,
                 }
             )
             return original_summary(self, key, filters, game_limit=game_limit, connection=connection)
@@ -248,6 +253,17 @@ def test_explorer_queries_use_an_isolated_worker_thread_connection(
         assert record["thread"] in connection_threads
         assert record["connection"] is not database.connection
         assert record["query_only"] == 1
+
+        page.min_elo_filter.setText("1500")
+        qtbot.waitUntil(
+            lambda: len(records) >= 2 and page._query_is_current,
+            timeout=5000,
+        )
+        filtered_record = records[-1]
+        assert filtered_record["filters"].min_elo == "1500"
+        assert filtered_record["thread"] != main_thread
+        assert filtered_record["thread"] in connection_threads
+        assert filtered_record["query_only"] == 1
         page.close()
 
 

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import sqlite3
+
 import chess
 import chess.variant
+import pytest
 
 from atomic_lab.domain.explorer import position_key
 from atomic_lab.domain.game import GameSession
@@ -229,6 +232,283 @@ def test_explorer_filters_player_source_result_dates_and_variant_end_to_end() ->
         assert explorer.list_variants() == ("Atomic", "Atomic Study")
 
 
+def test_explorer_elo_scopes_validate_ratings_and_match_consistently() -> None:
+    with Database(":memory:") as database:
+        database.migrate()
+        job_id = ImportRepository(database).create_job("local_pgn", "ratings.pgn")
+        ratings = (
+            ("WhiteIn", "1800", "2500"),
+            ("BothIn", "1800", "2000"),
+            ("BlackOnly", None, "1900"),
+            ("UnknownWhite", "?", "2000"),
+            ("Malformed", "-1", "2,000"),
+            ("LeadingZeros", "0001800", "0000"),
+            ("Huge", "999999999999999999999999999999", None),
+            ("Blank", " ", "\t"),
+            ("Zero", "0", None),
+        )
+        for name, white_elo, black_elo in ratings:
+            game_id = _store(
+                database,
+                job_id,
+                ("e2e4",),
+                result="1-0",
+                white=name,
+                date="2025.05.01",
+                source_kind="local_pgn",
+            )
+            database.connection.execute(
+                "UPDATE imported_games SET white_elo = ?, black_elo = ? WHERE id = ?",
+                (white_elo, black_elo, game_id),
+            )
+
+        explorer = ExplorerRepository(database)
+        key = position_key(chess.variant.AtomicBoard())
+
+        def ids(filters: ExplorerFilters) -> set[str]:
+            return {
+                game.white or ""
+                for game in explorer.matching_games(key, filters, limit=20).games
+            }
+
+        bounded = {"WhiteIn", "BothIn", "BlackOnly", "UnknownWhite", "LeadingZeros"}
+        assert ids(ExplorerFilters(min_elo="1800", max_elo="2000")) == bounded
+        assert ids(
+            ExplorerFilters(min_elo="1800", max_elo="2000", elo_scope="white")
+        ) == {"WhiteIn", "BothIn", "LeadingZeros"}
+        assert ids(
+            ExplorerFilters(min_elo="1800", max_elo="2000", elo_scope="black")
+        ) == {"BothIn", "BlackOnly", "UnknownWhite"}
+        assert ids(
+            ExplorerFilters(min_elo="1800", max_elo="2000", elo_scope="both")
+        ) == {"BothIn"}
+        assert ids(ExplorerFilters(min_elo="1800", max_elo="1800", elo_scope="white")) == {
+            "WhiteIn",
+            "BothIn",
+            "LeadingZeros",
+        }
+        assert ids(ExplorerFilters(max_elo="0", elo_scope="white")) == {"Zero"}
+        assert ids(ExplorerFilters(min_elo="2500", elo_scope="white")) == {"Huge"}
+
+        combined = ExplorerFilters(
+            player="BothIn",
+            source_kind="local_pgn",
+            result="1-0",
+            min_elo="1800",
+            max_elo="2000",
+            elo_scope="both",
+        )
+        assert explorer.position_summary(key, combined).matched_games == 1
+        assert explorer.matching_game_count(key, combined) == 1
+        page = explorer.matching_games(key, combined, limit=1)
+        assert tuple(game.white for game in page.games) == ("BothIn",)
+        assert page.next_cursor is None
+        moves = explorer.move_stats(key, combined)
+        assert sum(move.games for move in moves) == 1
+        paged_filter = ExplorerFilters(
+            min_elo="1800", max_elo="1800", elo_scope="white"
+        )
+        first_page = explorer.matching_games(key, paged_filter, limit=2)
+        second_page = explorer.matching_games(
+            key, paged_filter, after_game_id=first_page.next_cursor or 0, limit=2
+        )
+        page_ids = tuple(game.game_id for game in first_page.games + second_page.games)
+        assert len(page_ids) == len(set(page_ids)) == 3
+        assert tuple(sorted(page_ids)) == page_ids
+        assert explorer.matching_game_count(key, paged_filter) == 3
+        assert explorer.position_summary(key, paged_filter).matched_games == 3
+        assert sum(stat.games for stat in explorer.move_stats(key, paged_filter)) == 3
+        assert explorer.position_summary(
+            key, ExplorerFilters(min_elo="1800", max_elo="1800", elo_scope="white")
+        ).matched_games == 3
+        assert explorer.position_summary(
+            key, ExplorerFilters(min_elo="2000", max_elo="2000", elo_scope="black")
+        ).matched_games == 2
+
+        with pytest.raises(ValueError, match="Minimum Elo"):
+            explorer.matching_game_count(
+                key, ExplorerFilters(min_elo="2001", max_elo="2000")
+            )
+        for invalid in ("-1", "1.5", " 1800", "１２", "?"):
+            with pytest.raises(ValueError, match="whole number"):
+                explorer.sampled_game_ids(ExplorerFilters(min_elo=invalid))
+
+
+def test_explorer_elo_filters_reject_blob_ratings_by_scope() -> None:
+    with Database(":memory:") as database:
+        database.migrate()
+        job_id = ImportRepository(database).create_job("local_pgn", "blob-ratings.pgn")
+        white_blob = _store(
+            database,
+            job_id,
+            ("e2e4",),
+            result="1-0",
+            white="WhiteBlob",
+            date="2025.05.01",
+        )
+        black_blob = _store(
+            database,
+            job_id,
+            ("e2e4",),
+            result="1-0",
+            white="BlackBlob",
+            date="2025.05.02",
+        )
+        text_rating = _store(
+            database,
+            job_id,
+            ("e2e4",),
+            result="1-0",
+            white="TextRating",
+            date="2025.05.03",
+        )
+        database.connection.execute(
+            "UPDATE imported_games SET white_elo = ? WHERE id = ?",
+            (sqlite3.Binary(b"1500"), white_blob),
+        )
+        database.connection.execute(
+            "UPDATE imported_games SET black_elo = ? WHERE id = ?",
+            (sqlite3.Binary(b"1500"), black_blob),
+        )
+        database.connection.execute(
+            "UPDATE imported_games SET white_elo = '1500' WHERE id = ?",
+            (text_rating,),
+        )
+
+        explorer = ExplorerRepository(database)
+        key = position_key(chess.variant.AtomicBoard())
+        cases = (
+            (
+                ExplorerFilters(min_elo="1500", max_elo="1500", elo_scope="white"),
+                {"TextRating"},
+            ),
+            (ExplorerFilters(min_elo="1500", max_elo="1500", elo_scope="black"), set()),
+            (
+                ExplorerFilters(min_elo="1500", max_elo="1500", elo_scope="either"),
+                {"TextRating"},
+            ),
+            (ExplorerFilters(min_elo="1500", max_elo="1500", elo_scope="both"), set()),
+        )
+        for filters, expected_names in cases:
+            page = explorer.matching_games(key, filters, limit=10)
+            assert {game.white for game in page.games} == expected_names
+            assert explorer.matching_game_count(key, filters) == len(expected_names)
+            assert explorer.position_summary(key, filters).eligible_games == len(expected_names)
+
+
+def test_explorer_combines_elo_with_all_metadata_filters_across_query_surfaces() -> None:
+    with Database(":memory:") as database:
+        database.migrate()
+        imports = ImportRepository(database)
+        jobs = {
+            source: imports.create_job(source, f"{source}.pgn")
+            for source in ("local_pgn", "lichess")
+        }
+        cases = (
+            ("Target", "1-0", "2025.05.01", "local_pgn", "Atomic Study", "1800", "2000"),
+            ("OtherSource", "1-0", "2025.05.01", "lichess", "Atomic Study", "1800", "2000"),
+            ("OtherResult", "0-1", "2025.05.01", "local_pgn", "Atomic Study", "1800", "2000"),
+            ("OtherDate", "1-0", "2025.05.03", "local_pgn", "Atomic Study", "1800", "2000"),
+            ("OtherVariant", "1-0", "2025.05.01", "local_pgn", "Atomic", "1800", "2000"),
+            ("OtherPlayer", "1-0", "2025.05.01", "local_pgn", "Atomic Study", "1800", "2000"),
+            ("OtherRating", "1-0", "2025.05.01", "local_pgn", "Atomic Study", "1700", "2000"),
+        )
+        matching_game_id = None
+        for name, result, date, source, variant, white_elo, black_elo in cases:
+            game_id = _store(
+                database,
+                jobs[source],
+                ("e2e4",),
+                result=result,
+                white=name,
+                date=date,
+                source_kind=source,
+            )
+            database.connection.execute(
+                "UPDATE imported_games SET variant = ?, white_elo = ?, black_elo = ? "
+                "WHERE id = ?",
+                (variant, white_elo, black_elo, game_id),
+            )
+            if name == "Target":
+                matching_game_id = game_id
+
+        assert matching_game_id is not None
+        explorer = ExplorerRepository(database)
+        key = position_key(chess.variant.AtomicBoard())
+        filters = ExplorerFilters(
+            player="Target",
+            source_kind="local_pgn",
+            result="1-0",
+            date_from="2025-05-01",
+            date_to="2025-05-02",
+            variant="Atomic Study",
+            min_elo="1800",
+            max_elo="2000",
+            elo_scope="both",
+        )
+
+        sampled_ids = explorer.sampled_game_ids(filters, game_limit=1_000)
+        summary = explorer.position_summary(key, filters, game_limit=1_000)
+        moves = explorer.move_stats(key, filters, game_limit=1_000)
+        count = explorer.matching_game_count(key, filters)
+        page = explorer.matching_games(key, filters, limit=1)
+
+        assert sampled_ids == (matching_game_id,)
+        assert (
+            summary.eligible_games,
+            summary.selected_games,
+            summary.indexed_games,
+            summary.matched_games,
+        ) == (1, 1, 1, 1)
+        assert tuple((move.san, move.games) for move in moves) == (("e4", 1),)
+        assert count == len(page.games) == 1
+        assert page.games[0].game_id == matching_game_id
+        assert page.next_cursor is None
+
+
+def test_explorer_rating_filters_use_distinct_cached_results_and_keys() -> None:
+    with Database(":memory:") as database:
+        database.migrate()
+        job_id = ImportRepository(database).create_job("local_pgn", "ratings-cache.pgn")
+        for name, white_elo in (("Rated", "1800"), ("Low", "1700"), ("Unknown", "?")):
+            game_id = _store(
+                database,
+                job_id,
+                ("e2e4",),
+                result="1-0",
+                white=name,
+                date="2025.06.01",
+            )
+            database.connection.execute(
+                "UPDATE imported_games SET white_elo = ? WHERE id = ?",
+                (white_elo, game_id),
+            )
+
+        explorer = ExplorerRepository(database)
+        key = position_key(chess.variant.AtomicBoard())
+        unfiltered = ExplorerFilters()
+        rated = ExplorerFilters(min_elo="1800", elo_scope="white")
+        all_summary = explorer.position_summary(key, unfiltered)
+        all_moves = explorer.move_stats(key, unfiltered)
+        rated_summary = explorer.position_summary(key, rated)
+        rated_moves = explorer.move_stats(key, rated)
+
+        assert all_summary.matched_games == 3
+        assert sum(move.games for move in all_moves) == 3
+        assert rated_summary.matched_games == 1
+        assert sum(move.games for move in rated_moves) == 1
+        assert explorer.position_summary(key, rated) is rated_summary
+        assert explorer.move_stats(key, rated) is rated_moves
+        assert explorer.position_summary(key, unfiltered) is all_summary
+        assert explorer.move_stats(key, unfiltered) is all_moves
+
+        generation = explorer._generation()
+        assert ("summary", generation, key, unfiltered, explorer.DEFAULT_GAME_LIMIT) in explorer._cache
+        assert ("summary", generation, key, rated, explorer.DEFAULT_GAME_LIMIT) in explorer._cache
+        assert ("moves", generation, key, unfiltered, explorer.DEFAULT_GAME_LIMIT) in explorer._cache
+        assert ("moves", generation, key, rated, explorer.DEFAULT_GAME_LIMIT) in explorer._cache
+
+
 def test_explorer_cache_invalidates_when_a_new_game_is_indexed() -> None:
     with Database(":memory:") as database:
         database.migrate()
@@ -325,8 +605,8 @@ def test_explorer_game_limit_uses_deterministic_sample_and_leaves_pages_unlimite
             """
             INSERT INTO imported_games(
                 job_id, source_kind, source_game_id, white, black, result, variant,
-                played_at, pgn_hash, pgn, date_played, explorer_indexed
-            ) VALUES (?, 'local_pgn', ?, ?, 'Opponent', ?, 'Atomic', NULL, ?, NULL, '2025.01.01', 1)
+                played_at, pgn_hash, pgn, date_played, explorer_indexed, white_elo
+            ) VALUES (?, 'local_pgn', ?, ?, 'Opponent', ?, 'Atomic', NULL, ?, NULL, '2025.01.01', 1, ?)
             """,
             (
                 (
@@ -335,6 +615,7 @@ def test_explorer_game_limit_uses_deterministic_sample_and_leaves_pages_unlimite
                     "Chosen" if index % 2 == 0 else "Other",
                     results[index % len(results)],
                     f"sample-{index}",
+                    "1800" if index % 2 == 0 else "1700",
                 )
                 for index in range(game_count)
             ),
@@ -393,6 +674,24 @@ def test_explorer_game_limit_uses_deterministic_sample_and_leaves_pages_unlimite
             == "Chosen"
             for game_id in chosen_sample
         )
+        elo_filter = ExplorerFilters(min_elo="1800", elo_scope="white")
+        elo_sample = explorer.sampled_game_ids(elo_filter, game_limit=1_000)
+        assert len(elo_sample) == 1_000
+        assert all(
+            connection.execute(
+                "SELECT white_elo FROM imported_games WHERE id = ?", (game_id,)
+            ).fetchone()[0]
+            == "1800"
+            for game_id in elo_sample
+        )
+        elo_summary = explorer.position_summary(start_key, elo_filter, game_limit=1_000)
+        assert elo_summary.eligible_games == game_count // 2
+        assert elo_summary.selected_games == 1_000
+        assert elo_summary.matched_games == 1_000
+        assert sum(
+            move.games
+            for move in explorer.move_stats(start_key, elo_filter, game_limit=1_000)
+        ) == 1_000
         assert explorer.clamp_game_limit(1) == 1_000
         assert explorer.clamp_game_limit(100_001) == 100_000
 

@@ -288,6 +288,74 @@ def test_explorer_ui_passes_player_source_result_date_and_variant_filters(qtbot,
         page.close()
 
 
+def test_explorer_elo_controls_filter_clear_and_reject_invalid_ranges(qtbot, tmp_path) -> None:
+    with Database(tmp_path / "explorer-elo-controls.db") as database:
+        database.migrate()
+        _import_game(database, white="Rated")
+        _import_game(database, white="Unknown")
+        database.connection.execute(
+            "UPDATE imported_games SET white_elo = '1800', black_elo = '1700' "
+            "WHERE white = 'Rated'"
+        )
+        database.connection.execute(
+            "UPDATE imported_games SET white_elo = '?', black_elo = '-1' "
+            "WHERE white = 'Unknown'"
+        )
+        database.connection.commit()
+        page = ExplorePage(database)
+        qtbot.addWidget(page)
+        page.show()
+        qtbot.waitUntil(
+            lambda: page._query_is_current and page.games_table.rowCount() == 2,
+            timeout=5000,
+        )
+
+        assert page.min_elo_filter.text() == ""
+        assert page.max_elo_filter.text() == ""
+        assert page.elo_scope_filter.currentData() == "either"
+        page.min_elo_filter.setText("1800")
+        page.max_elo_filter.setText("1800")
+        page.elo_scope_filter.setCurrentIndex(page.elo_scope_filter.findData("white"))
+        qtbot.waitUntil(
+            lambda: page._query_is_current and page.games_table.rowCount() == 1,
+            timeout=5000,
+        )
+        assert page.games_count_label.text() == "1 matching game"
+
+        page.elo_scope_filter.setCurrentIndex(page.elo_scope_filter.findData("black"))
+        qtbot.waitUntil(
+            lambda: page._query_is_current and page.games_table.rowCount() == 0,
+            timeout=5000,
+        )
+        assert page.games_count_label.text() == "0 matching games"
+
+        page.min_elo_filter.setText("2000")
+        assert page._query_is_current is False
+        assert page.rating_error_label.isVisible()
+        assert "greater than" in page.rating_error_label.text()
+        assert page.games_table.rowCount() == 0
+        assert page.games_count_label.text() == "Unavailable (invalid Elo filter)"
+        page.min_elo_filter.setText("1800")
+        page.max_elo_filter.setText("invalid")
+        assert page._query_is_current is False
+        assert page.rating_error_label.isVisible()
+        assert "whole number" in page.rating_error_label.text()
+        assert page.games_table.rowCount() == 0
+        assert page.games_count_label.text() == "Unavailable (invalid Elo filter)"
+        assert page.status_label.text().startswith("Invalid Elo filter:")
+
+        page.clear_filters_button.click()
+        qtbot.waitUntil(
+            lambda: page._query_is_current and page.games_table.rowCount() == 2,
+            timeout=5000,
+        )
+        assert page.min_elo_filter.text() == ""
+        assert page.max_elo_filter.text() == ""
+        assert page.elo_scope_filter.currentData() == "either"
+        assert not page.rating_error_label.isVisible()
+        page.close()
+
+
 def test_explorer_layout_reflows_and_outcome_bars_exclude_unknown_results(
     qtbot, tmp_path
 ) -> None:
@@ -377,6 +445,8 @@ def test_explorer_ui_uses_bounded_keyset_pages(qtbot, tmp_path) -> None:
                 white=f"Player{index:02}",
                 date=f"2025.04.{index % 30 + 1:02}",
             )
+        database.connection.execute("UPDATE imported_games SET white_elo = '1800'")
+        database.connection.commit()
         page = ExplorePage(database)
         qtbot.addWidget(page)
         page.show()
@@ -413,6 +483,22 @@ def test_explorer_ui_uses_bounded_keyset_pages(qtbot, tmp_path) -> None:
         }
         assert len(all_ids) == 31
         assert first_page_ids < all_ids
+
+        page.min_elo_filter.setText("1800")
+        assert page._next_cursor is None
+        assert not page.next_games_button.isEnabled()
+        qtbot.waitUntil(
+            lambda: page._query_is_current
+            and page.games_table.rowCount() == 30
+            and page.next_games_button.isEnabled(),
+            timeout=5000,
+        )
+        page.next_games_button.click()
+        qtbot.waitUntil(
+            lambda: page.games_table.rowCount() == 31
+            and not page.next_games_button.isEnabled(),
+            timeout=5000,
+        )
         page.close()
 
 
