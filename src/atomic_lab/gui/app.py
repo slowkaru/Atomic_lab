@@ -351,6 +351,9 @@ class MainWindow(QMainWindow):
         self.database_page.database_updated.connect(self._on_database_updated)
         self.import_page.quizzes_created.connect(self._on_quizzes_created)
         self.import_page.import_completed.connect(self.explore_page.refresh)
+        self.import_page.import_completed.connect(
+            self.training_page.invalidate_player_suggestions
+        )
         self.import_page.import_completed.connect(self.home_page.invalidate_data)
         self.import_page.open_game_in_analysis.connect(self._on_open_game_in_analysis)
         self.import_page.open_game_in_review.connect(self._on_open_game_in_review)
@@ -613,6 +616,7 @@ class MainWindow(QMainWindow):
     def _on_review_completed(self, _game_id: int) -> None:
         self.database_page.refresh()
         self.statistics_page.refresh()
+        self.training_page.invalidate_player_suggestions()
         self.training_page.refresh_quizzes()
         self.import_page._refresh_games_table()
         self.home_page.invalidate_data()
@@ -621,6 +625,7 @@ class MainWindow(QMainWindow):
         self.import_page._refresh()
         self.review_page.refresh_saved_games()
         self.explore_page.refresh()
+        self.training_page.invalidate_player_suggestions()
         self.training_page.refresh_quizzes()
         self.statistics_page.refresh()
         self.home_page.invalidate_data()
@@ -637,6 +642,7 @@ class MainWindow(QMainWindow):
         self.import_page._refresh()
         self.review_page.refresh_saved_games()
         self.explore_page.refresh()
+        self.training_page.invalidate_player_suggestions()
         self.training_page.refresh_quizzes()
         self.statistics_page.refresh()
         self.home_page.invalidate_data()
@@ -662,6 +668,7 @@ class MainWindow(QMainWindow):
     def _on_database_updated(self) -> None:
         """Refresh dependent pages after an in-place edit/delete of the database."""
         self.review_page.refresh_saved_games()
+        self.training_page.invalidate_player_suggestions()
         self.training_page.refresh_quizzes()
         self.statistics_page.refresh()
         self.home_page.invalidate_data()

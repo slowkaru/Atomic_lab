@@ -848,9 +848,20 @@ class ImportRepository:
             ).fetchone()
         return ImportedGameRecord(**dict(row)) if row is not None else None
 
-    def distinct_players(self, limit: int = 50) -> list[str]:
-        with self.database.shared_read() as connection:
-            rows = connection.execute(
+    def distinct_players(
+        self,
+        limit: int = 50,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> list[str]:
+        """List distinct player names, optionally using a caller-owned connection."""
+        lease = (
+            contextlib.nullcontext(connection)
+            if connection is not None
+            else self.database.shared_read()
+        )
+        with lease as db_connection:
+            rows = db_connection.execute(
                 """
                 SELECT name FROM (
                     SELECT white AS name FROM imported_games WHERE white IS NOT NULL AND white != ''

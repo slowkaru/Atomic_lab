@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -8,7 +9,7 @@ from pathlib import Path
 
 import chess
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot, Qt
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QShowEvent
 from PySide6.QtWidgets import (
     QCompleter,
     QHBoxLayout,
@@ -48,6 +49,7 @@ from atomic_lab.gui.evaluation_bar import EvaluationBar
 from atomic_lab.gui.layout_parts import board_column, page_root, scrollable_sidebar, section_label
 from atomic_lab.gui.theme import CLASSIFICATION_COLORS
 from atomic_lab.gui.wheel_safe import WheelSafeComboBox, WheelSafeSpinBox
+from atomic_lab.gui.workers import run_async
 from atomic_lab.review.pgn import PGNError, parse_pgn
 from atomic_lab.storage.database import Database
 from atomic_lab.storage.repositories import (
@@ -66,6 +68,8 @@ from atomic_lab.training.service import (
     PlayerQuizResult,
     TrainingService,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 
 class _TrainingWorkerSignals(QObject):
@@ -137,6 +141,10 @@ class TrainingPage(QWidget):
         self._worker: _TrainingWorker | None = None
         self._generating = False
         self._shutting_down = False
+        self._player_suggestions: tuple[str, ...] | None = None
+        self._player_suggestions_generation = 0
+        self._player_suggestions_in_flight: int | None = None
+        self._player_suggestions_failed_generation: int | None = None
         self._request: AnalysisRequest | None = None
         self._request_callback: Callable[[PositionAnalysis], None] | None = None
         self._request_fen = ""
@@ -147,7 +155,6 @@ class TrainingPage(QWidget):
         self._perf_operation_timer = None
 
         self._build_ui()
-        self._refresh_player_suggestions()
         self._refresh_history()
 
     def _build_ui(self) -> None:
@@ -174,6 +181,14 @@ class TrainingPage(QWidget):
         self.username_edit.setPlaceholderText("Lichess username (player_mistakes)")
         self.username_edit.setMaximumWidth(220)
         self.username_edit.hide()
+        self.player_suggestions_status = QLabel(
+            "Player names load when Training opens."
+        )
+        self.player_suggestions_status.setObjectName("Muted")
+        self.player_suggestions_status.setWordWrap(True)
+        self.player_suggestions_status.hide()
+        self.retry_player_suggestions_button = QPushButton("Retry")
+        self.retry_player_suggestions_button.hide()
         self.generate_button = QPushButton("Generate quizzes")
         self.next_button = QPushButton("Next quiz")
         self.next_button.setEnabled(False)
@@ -190,6 +205,8 @@ class TrainingPage(QWidget):
         controls.addWidget(QLabel("Quiz moves"))
         controls.addWidget(self.quiz_moves_spin)
         controls.addWidget(self.username_edit)
+        controls.addWidget(self.player_suggestions_status)
+        controls.addWidget(self.retry_player_suggestions_button)
         controls.addWidget(self.generate_button)
         controls.addWidget(self.next_button)
         controls.addWidget(self.review_button)
@@ -329,6 +346,13 @@ class TrainingPage(QWidget):
         self.board.move_played.connect(self._on_move_played)
         self.move_history.currentRowChanged.connect(self._navigate_move_history)
         self.mode.currentTextChanged.connect(self._mode_changed)
+        self.retry_player_suggestions_button.clicked.connect(
+            self._retry_player_suggestions
+        )
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802 - Qt override
+        super().showEvent(event)
+        self._refresh_player_suggestions()
 
     def _engine_settings(self) -> EngineSettings:
         return EngineSettings(
@@ -340,11 +364,112 @@ class TrainingPage(QWidget):
         )
 
     def _refresh_player_suggestions(self) -> None:
-        players = self.imports.distinct_players(limit=50)
+        if self._shutting_down or self._player_suggestions is not None:
+            return
+        generation = self._player_suggestions_generation
+        if (
+            self._player_suggestions_in_flight is not None
+            or self._player_suggestions_failed_generation == generation
+        ):
+            return
+
+        self._player_suggestions_in_flight = generation
+        self.retry_player_suggestions_button.setEnabled(False)
+        self.retry_player_suggestions_button.hide()
+        self.player_suggestions_status.setText("Loading player names...")
+        if self.mode.currentText() == "player_mistakes":
+            self.player_suggestions_status.show()
+
+        database = self.database
+        imports = self.imports
+
+        def load_suggestions() -> list[str]:
+            with database.read_connection() as connection:
+                return imports.distinct_players(
+                    limit=50,
+                    connection=connection,
+                )
+
+        run_async(
+            load_suggestions,
+            lambda players: self._player_suggestions_loaded(
+                generation, players
+            ),
+            lambda message: self._player_suggestions_failed(
+                generation, message
+            ),
+            context=self,
+        )
+
+    def _apply_player_suggestions(self, players: tuple[str, ...]) -> None:
         if players:
-            completer = QCompleter(players, self.username_edit)
+            completer = QCompleter(list(players), self.username_edit)
             completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
             self.username_edit.setCompleter(completer)
+            self.player_suggestions_status.setText("")
+        else:
+            self.username_edit.setCompleter(None)
+            self.player_suggestions_status.setText("No player names found.")
+        self.retry_player_suggestions_button.hide()
+        self.retry_player_suggestions_button.setEnabled(True)
+        if self.mode.currentText() == "player_mistakes":
+            self.player_suggestions_status.show()
+
+    def _player_suggestions_loaded(
+        self, generation: int, players: object
+    ) -> None:
+        if self._player_suggestions_in_flight == generation:
+            self._player_suggestions_in_flight = None
+        if self._shutting_down:
+            return
+        if generation != self._player_suggestions_generation:
+            if self.isVisible():
+                self._refresh_player_suggestions()
+            return
+        if not isinstance(players, list) or not all(
+            isinstance(player, str) for player in players
+        ):
+            self._player_suggestions_failed(
+                generation, "The player lookup returned invalid data."
+            )
+            return
+        self._player_suggestions = tuple(players)
+        self._player_suggestions_failed_generation = None
+        self._apply_player_suggestions(self._player_suggestions)
+
+    def _player_suggestions_failed(self, generation: int, message: str) -> None:
+        if self._player_suggestions_in_flight == generation:
+            self._player_suggestions_in_flight = None
+        if self._shutting_down:
+            return
+        if generation != self._player_suggestions_generation:
+            if self.isVisible():
+                self._refresh_player_suggestions()
+            return
+        self._player_suggestions_failed_generation = generation
+        LOGGER.error("Could not load training player suggestions: %s", message)
+        self.player_suggestions_status.setText(
+            f"Could not load player names: {message}"
+        )
+        self.retry_player_suggestions_button.setEnabled(True)
+        self.retry_player_suggestions_button.setVisible(
+            self.mode.currentText() == "player_mistakes"
+        )
+        if self.mode.currentText() == "player_mistakes":
+            self.player_suggestions_status.show()
+
+    def invalidate_player_suggestions(self) -> None:
+        self._player_suggestions_generation += 1
+        self._player_suggestions = None
+        self._player_suggestions_failed_generation = None
+        self.username_edit.setCompleter(None)
+        self.player_suggestions_status.setText("Loading player names...")
+        if self.isVisible():
+            self._refresh_player_suggestions()
+
+    def _retry_player_suggestions(self) -> None:
+        self._player_suggestions_failed_generation = None
+        self._refresh_player_suggestions()
 
     def _selected_scope(self) -> str:
         text = self.mistake_scope.currentText()
@@ -356,12 +481,17 @@ class TrainingPage(QWidget):
 
     def _mode_changed(self, text: str) -> None:
         self.username_edit.setVisible(text == "player_mistakes")
+        self.player_suggestions_status.setVisible(text == "player_mistakes")
+        self.retry_player_suggestions_button.setVisible(
+            text == "player_mistakes"
+            and self._player_suggestions_failed_generation
+            == self._player_suggestions_generation
+        )
         self.mistake_scope.setEnabled(text in {"mistakes", "recurring", "daily"})
         if text == "player_mistakes":
             self._refresh_player_suggestions()
 
     def refresh_quizzes(self, username: str | None = None) -> None:
-        self._refresh_player_suggestions()
         self._refresh_history()
         if username:
             self.username_edit.setText(username)
