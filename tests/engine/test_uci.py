@@ -344,6 +344,23 @@ def test_missing_engine_has_clear_error(tmp_path: Path) -> None:
         UCIEngine(tmp_path / "missing.exe").start()
 
 
+def test_uci_handshake_wait_is_cancellable() -> None:
+    cancel = threading.Event()
+    timer = threading.Timer(0.05, cancel.set)
+    timer.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(AnalysisCancelled):
+            UCIEngine(ENGINE_PATH)._wait_for(
+                "uciok",
+                timeout=10.0,
+                cancel_event=cancel,
+            )
+    finally:
+        timer.join()
+    assert time.monotonic() - started < 1.0
+
+
 @pytest.mark.engine
 @pytest.mark.skipif(not ENGINE_PATH.exists(), reason="Fairy-Stockfish binary is not installed")
 def test_engine_and_pythonchess_agree_on_atomic_castling() -> None:

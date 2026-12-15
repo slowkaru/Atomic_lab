@@ -270,15 +270,22 @@ def find_nnue(
     return None
 
 
-def verify_nnue(path: str | Path) -> Path:
+def verify_nnue(
+    path: str | Path,
+    cancel_event: threading.Event | None = None,
+) -> Path:
     network = Path(path).expanduser()
     if not network.is_file():
         raise NNUEVerificationError(f"Atomic NNUE network not found: {network}")
 
     digest = hashlib.sha256()
     with network.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        while chunk := stream.read(1024 * 1024):
+            if cancel_event is not None and cancel_event.is_set():
+                raise AnalysisCancelled("Fairy-Stockfish startup cancelled")
             digest.update(chunk)
+    if cancel_event is not None and cancel_event.is_set():
+        raise AnalysisCancelled("Fairy-Stockfish startup cancelled")
     actual = digest.hexdigest()
     if actual != NNUE_SHA256:
         raise NNUEVerificationError(
@@ -306,9 +313,14 @@ class UCIEngine:
         self._stderr_thread: threading.Thread | None = None
         self._options: dict[str, set[str]] = {}
 
-    def start(self) -> UCIEngine:
+    def start(
+        self,
+        cancel_event: threading.Event | None = None,
+    ) -> UCIEngine:
         if self._process is not None:
             return self
+        if cancel_event is not None and cancel_event.is_set():
+            raise AnalysisCancelled("Fairy-Stockfish startup cancelled")
         if not self.path.is_file():
             raise EngineError(f"Fairy-Stockfish executable not found: {self.path}")
 
@@ -318,7 +330,9 @@ class UCIEngine:
                 f"Atomic NNUE network not found. Expected {NNUE_FILENAME} beside "
                 f"Fairy-Stockfish or download it from {NNUE_DOWNLOAD_URL}"
             )
-        self.nnue_path = verify_nnue(network)
+        self.nnue_path = verify_nnue(network, cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            raise AnalysisCancelled("Fairy-Stockfish startup cancelled")
         self.nnue_sha256 = NNUE_SHA256
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -342,7 +356,7 @@ class UCIEngine:
 
         try:
             self._send("uci")
-            self._wait_for("uciok", timeout=10.0)
+            self._wait_for("uciok", timeout=10.0, cancel_event=cancel_event)
             variant_options = self._options.get("UCI_Variant", set())
             if "atomic" not in variant_options:
                 raise AtomicVariantError("Fairy-Stockfish does not advertise the atomic UCI variant")
@@ -355,26 +369,29 @@ class UCIEngine:
             self._send("setoption name Use NNUE value true")
             self._send("setoption name UCI_AnalyseMode value true")
             self._send("isready")
-            self._wait_for("readyok", timeout=10.0)
-            self._verify_nnue_runtime()
+            self._wait_for("readyok", timeout=10.0, cancel_event=cancel_event)
+            self._verify_nnue_runtime(cancel_event)
         except Exception:
             self.close()
             raise
         self.atomic_verified = True
         return self
 
-    def _verify_nnue_runtime(self) -> None:
+    def _verify_nnue_runtime(
+        self,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         self._send("position startpos")
         self._send("eval")
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                raise AnalysisCancelled("Fairy-Stockfish startup cancelled")
             remaining = max(0.01, deadline - time.monotonic())
             try:
-                line = self._lines.get(timeout=remaining)
-            except queue.Empty as exc:
-                raise NNUEVerificationError(
-                    "Fairy-Stockfish did not report an NNUE evaluation after loading the network"
-                ) from exc
+                line = self._lines.get(timeout=min(0.1, remaining))
+            except queue.Empty:
+                continue
             if line is None:
                 raise NNUEVerificationError(
                     "Fairy-Stockfish exited while verifying the NNUE network"
@@ -431,14 +448,21 @@ class UCIEngine:
             except (BrokenPipeError, OSError) as exc:
                 raise EngineError(f"Fairy-Stockfish communication failed: {exc}") from exc
 
-    def _wait_for(self, expected: str, timeout: float) -> None:
+    def _wait_for(
+        self,
+        expected: str,
+        timeout: float,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                raise AnalysisCancelled("Fairy-Stockfish startup cancelled")
             remaining = max(0.01, deadline - time.monotonic())
             try:
-                line = self._lines.get(timeout=remaining)
-            except queue.Empty as exc:
-                raise EngineError(f"Timed out waiting for Fairy-Stockfish '{expected}'") from exc
+                line = self._lines.get(timeout=min(0.1, remaining))
+            except queue.Empty:
+                continue
             if line is None:
                 raise EngineError("Fairy-Stockfish exited unexpectedly")
             if line == expected:

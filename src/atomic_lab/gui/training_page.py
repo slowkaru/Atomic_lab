@@ -116,6 +116,9 @@ class TrainingPage(QWidget):
         self.games = GameRepository(database)
         self.settings_repo = SettingsRepository(database)
         self.engine_service = AsyncEngineService(engine_path) if engine_path is not None else None
+        if self.engine_service is not None:
+            service = self.engine_service
+            self.destroyed.connect(lambda _obj=None, service=service: service.close())
 
         self.queue: list[QuizRecord] = []
         self.current_quiz: QuizRecord | None = None
@@ -714,7 +717,10 @@ class TrainingPage(QWidget):
         QMessageBox.warning(self, "Training generation failed", message)
 
     def is_generating(self) -> bool:
-        return self._generating
+        return self._generating or (
+            self.engine_service is not None
+            and self.engine_service.shutdown_pending()
+        )
 
     def cancel(self) -> None:
         self._cancel()
@@ -723,6 +729,9 @@ class TrainingPage(QWidget):
         """Phase 10K.2: set the shutdown gate so no new workers can be launched."""
         self._shutting_down = True
         self.cancel_event.set()
+        self._stop_engine_analysis()
+        if self.engine_service is not None:
+            self.engine_service.close()
 
     def _cancel(self) -> None:
         self.cancel_event.set()

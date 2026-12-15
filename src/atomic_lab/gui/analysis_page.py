@@ -9,7 +9,7 @@ import chess
 import chess.engine
 import chess.variant
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QShowEvent
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -119,6 +119,9 @@ class AnalysisPage(QWidget):
         self._manual_moves_go_to_variation = False
         self._updating_variation_combo = False
         self.engine_service = AsyncEngineService(engine_path) if engine_path is not None else None
+        if self.engine_service is not None:
+            service = self.engine_service
+            self.destroyed.connect(lambda _obj=None, service=service: service.close())
         self.coach = self._make_coach()
         self.current_analysis: PositionAnalysis | None = None
         self.current_threat_analysis: PositionAnalysis | None = None
@@ -130,6 +133,8 @@ class AnalysisPage(QWidget):
         self._request = None
         self._request_callback = None
         self._request_fen = ""
+        self._initial_analysis_requested = False
+        self._retry_request = None
         self._preview_board: chess.variant.AtomicBoard | None = None
         # When set, the move list highlights this ply (the move a quiz was
         # generated from) while the board sits on the position just before it.
@@ -171,7 +176,12 @@ class AnalysisPage(QWidget):
         self._build_ui()
         self._refresh_variation_selector()
         self._refresh_board()
-        self._submit_current_analysis()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        if not self._initial_analysis_requested and not self._shutting_down:
+            self._initial_analysis_requested = True
+            self._submit_current_analysis()
 
     def _apply_status_bar_height(self) -> None:
         """Reserve a fixed two-line height for the board status / evaluation row.
@@ -258,6 +268,10 @@ class AnalysisPage(QWidget):
         self.progress.setMaximumWidth(140)
         self.progress.hide()
         toolbar_layout.addWidget(self.progress)
+        self.retry_analysis_button = secondary_button("Retry Analysis")
+        self.retry_analysis_button.hide()
+        self.retry_analysis_button.clicked.connect(self._retry_analysis)
+        toolbar_layout.addWidget(self.retry_analysis_button)
 
         toolbar_layout.addStretch(1)
 
@@ -1637,6 +1651,7 @@ class AnalysisPage(QWidget):
         # Phase 10K.4: never submit new engine work once shutdown begins.
         if self._shutting_down:
             return
+        self._initial_analysis_requested = True
         if clear_eval:
             self.evaluation_bar.set_score(None)
         if self.engine_service is None:
@@ -1647,7 +1662,15 @@ class AnalysisPage(QWidget):
         self._stop_analysis()
         self._request_fen = fen
         self._request_callback = callback
-        self._request = self.engine_service.submit(fen, settings or self._controls_settings())
+        effective_settings = settings or self._controls_settings()
+        self._retry_request = (fen, callback, clear_eval, effective_settings)
+        self.retry_analysis_button.hide()
+        try:
+            self._request = self.engine_service.submit(fen, effective_settings)
+        except Exception as exc:
+            self.board_status.setText(f"Engine error: {exc}")
+            self.retry_analysis_button.show()
+            return
         self._last_partial = None
         self._pending_arrow_refresh = False
         self.progress.show()
@@ -1662,6 +1685,9 @@ class AnalysisPage(QWidget):
     def _poll_analysis(self) -> None:
         timer = self._perf_operation_timer
         with timer.measure("analysis._poll_analysis") if timer is not None else nullcontext():
+            if self._shutting_down:
+                self._stop_analysis()
+                return
             if self._request is None:
                 self._poll_timer.stop()
                 self._arrow_timer.stop()
@@ -1695,12 +1721,26 @@ class AnalysisPage(QWidget):
                 return
             except EngineError as exc:
                 self.board_status.setText(str(exc))
+                self.retry_analysis_button.show()
                 return
             except Exception as exc:
                 self.board_status.setText(f"Engine error: {exc}")
+                self.retry_analysis_button.show()
                 return
+            self.retry_analysis_button.hide()
             if callback is not None:
                 callback(result)
+
+    def _retry_analysis(self) -> None:
+        if self._retry_request is None:
+            return
+        fen, callback, clear_eval, settings = self._retry_request
+        self._request_analysis(
+            fen,
+            callback,
+            clear_eval=clear_eval,
+            settings=settings,
+        )
 
     def _stop_analysis(self) -> None:
         if self._request is not None and self.engine_service is not None:
@@ -2054,10 +2094,20 @@ class AnalysisPage(QWidget):
         self._shutting_down = True
         self._game_review_cancel_event.set()
         self._stop_analysis()
+        if self.engine_service is not None:
+            self.engine_service.close()
 
     def is_running(self) -> bool:
         """Return True if a worker is still running."""
-        return self._game_review_running or self._classify_worker is not None or bool(self._workers)
+        return (
+            self._game_review_running
+            or self._classify_worker is not None
+            or bool(self._workers)
+            or (
+                self.engine_service is not None
+                and self.engine_service.shutdown_pending()
+            )
+        )
 
     def closeEvent(self, event) -> None:
         self._clear_assessments()
