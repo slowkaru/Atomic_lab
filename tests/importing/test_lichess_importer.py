@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import io
+import json
 import threading
 from datetime import datetime, timezone
 
@@ -40,9 +42,11 @@ class FakeResponse:
     def __exit__(self, exc_type, exc, traceback) -> None:
         pass
 
-    def iter_lines(self, decode_unicode: bool = False):
-        assert decode_unicode is True
-        yield from self._pgn.splitlines()
+    def iter_content(self, chunk_size: int, decode_unicode: bool = False):
+        assert decode_unicode is False
+        body = self._pgn.encode("utf-8")
+        for start in range(0, len(body), chunk_size):
+            yield body[start : start + chunk_size]
 
 
 class FakeSession:
@@ -55,12 +59,22 @@ class FakeSession:
         return self.response
 
 
-def test_imports_streamed_atomic_games_and_skips_malformed() -> None:
-    malformed = (
-        '[Event "Bad"]\n[Variant "Atomic"]\n[White "Bad"]\n[Black "Bob"]\n'
-        '[Result "*"]\n[UTCDate "2024.01.02"]\n[UTCTime "12:00:00"]\n\n1. e2e5 *\n'
-    )
-    session = FakeSession(FakeResponse(200, "\n\n".join([_pgn("Alice"), malformed])))
+def _ndjson(*pgns: str) -> str:
+    records = []
+    for index, pgn in enumerate(pgns):
+        headers = chess.pgn.read_game(io.StringIO(pgn)).headers
+        records.append(
+            {
+                "id": headers.get("GameId", f"game-{index}"),
+                "createdAt": 1_704_110_400_000 + index,
+                "pgn": pgn,
+            }
+        )
+    return "\n".join(json.dumps(record) for record in records)
+
+
+def test_imports_streamed_atomic_games_through_existing_storage_path() -> None:
+    session = FakeSession(FakeResponse(200, _ndjson(_pgn("Alice"))))
     client = LichessClient(session=session, api_token="secret-token")
     progress: list[ImportJobRecord] = []
     since = datetime(2024, 1, 1, tzinfo=timezone.utc)
@@ -74,7 +88,7 @@ def test_imports_streamed_atomic_games_and_skips_malformed() -> None:
             client=client,
             since=since,
             until=until,
-            max_games=2,
+            max_games=1,
             batch_size=1,
             on_progress=progress.append,
         )
@@ -84,22 +98,60 @@ def test_imports_streamed_atomic_games_and_skips_malformed() -> None:
         positions = database.connection.execute("SELECT COUNT(*) FROM imported_positions").fetchone()[0]
 
     assert job.status == "completed"
-    assert job.total_games == 2
-    assert job.processed_games == 2
+    assert job.total_games == 1
+    assert job.processed_games == 1
     assert job.imported_games == 1
-    assert job.skipped_games == 1
+    assert job.skipped_games == 0
     assert job.positions_added == 1
     assert games[0]["source_kind"] == "lichess_api"
     assert games[0]["source_game_id"] == "game-Alice"
     assert games[0]["played_at"] is not None
     assert positions == 1
     assert progress[-1].status == "completed"
+    assert session.calls[0][1]["params"]["max"] == 1
+
+
+def test_malformed_streamed_pgn_fails_after_preserving_prior_atomic_import() -> None:
+    malformed = (
+        '[Event "Bad"]\n[Variant "Atomic"]\n[White "Bad"]\n[Black "Bob"]\n'
+        '[Result "*"]\n[UTCDate "2024.01.02"]\n[UTCTime "12:00:00"]\n\n1. e2e5 *\n'
+    )
+    session = FakeSession(FakeResponse(200, _ndjson(_pgn("Alice"), malformed)))
+    client = LichessClient(session=session, api_token="secret-token")
+
+    with Database(":memory:") as database:
+        database.migrate()
+        job = import_lichess_user_games(
+            "alice",
+            database,
+            client=client,
+            max_games=2,
+            batch_size=1,
+        )
+        games = database.connection.execute(
+            "SELECT source_kind, source_game_id, played_at FROM imported_games"
+        ).fetchall()
+        positions = database.connection.execute("SELECT COUNT(*) FROM imported_positions").fetchone()[0]
+
+    assert job.status == "failed"
+    assert job.total_games == 2
+    assert job.processed_games == 1
+    assert job.imported_games == 1
+    assert job.skipped_games == 0
+    assert job.positions_added == 1
+    assert job.error is not None
+    assert "game-1" in job.error
+    assert "atomic_games_yielded=1" in job.error
+    assert games[0]["source_kind"] == "lichess_api"
+    assert games[0]["source_game_id"] == "game-Alice"
+    assert games[0]["played_at"] is not None
+    assert positions == 1
     assert session.calls[0][1]["params"]["max"] == 2
 
 
 def test_cancellation_marks_job_cancelled() -> None:
     session = FakeSession(
-        FakeResponse(200, "\n\n".join([_pgn("Alice"), _pgn("Bob", "d2d4", day=2)]))
+        FakeResponse(200, _ndjson(_pgn("Alice"), _pgn("Bob", "d2d4", day=2)))
     )
     client = LichessClient(session=session)
     cancel = threading.Event()
