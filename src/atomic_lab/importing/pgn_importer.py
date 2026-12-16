@@ -5,8 +5,10 @@ import io
 import json
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 import chess
 import chess.pgn
@@ -38,6 +40,16 @@ class ImportAdmissionError(PGNImportError):
     existing import error handling keeps working; no game is ever stored, so
     already-committed user data is untouched and no partial transaction remains.
     """
+
+
+@dataclass(frozen=True)
+class _PreparedPGN:
+    source_text: str
+    source_record_sha256: str
+    outcome: Literal["accepted", "filtered", "invalid"]
+    headers: tuple[tuple[str, str], ...] = ()
+    initial_fen: str | None = None
+    positions: tuple[tuple[str, str], ...] = ()
 
 
 def _require_import_admission(source: Path, database: Database) -> None:
@@ -199,6 +211,7 @@ def store_pgn_text(
     extra_headers: dict[str, str] | None = None,
     bump_generation: bool = True,
     chunk_claim: LichessChunkClaim | None = None,
+    record_sequence: int | None = None,
 ) -> tuple[bool, int]:
     """Import a single PGN from any source through the shared parser.
 
@@ -211,35 +224,32 @@ def store_pgn_text(
     ``bump_generation`` is disabled by bulk importers, which invalidate the
     Explorer caches once per batch rather than once per stored game.
     """
-    from atomic_lab.review.pgn import PGNError, PGNFilteredError, parse_pgn
+    if record_sequence is not None and chunk_claim is None:
+        raise ValueError("record_sequence requires a Lichess chunk claim")
+    prepared = _prepare_pgn(pgn_text, extra_headers=extra_headers)
+    if prepared.outcome == "invalid":
+        if chunk_claim is not None:
+            repository.record_invalid_lichess_game(
+                chunk_claim,
+                sequence=record_sequence,
+                source_record_sha256=prepared.source_record_sha256,
+            )
+        return False, 0
+    if prepared.outcome == "filtered":
+        if chunk_claim is not None:
+            repository.record_filtered_lichess_game(
+                chunk_claim,
+                sequence=record_sequence,
+                source_record_sha256=prepared.source_record_sha256,
+            )
+        return False, 0
 
-    try:
-        parsed = parse_pgn(pgn_text)
-    except PGNFilteredError:
-        if chunk_claim is not None:
-            repository.record_filtered_lichess_game(chunk_claim)
-        return False, 0
-    except PGNError:
-        # Non-Atomic or invalid PGN: skip it, never silently reinterpret.
-        if chunk_claim is not None:
-            repository.record_invalid_lichess_game(chunk_claim)
-        return False, 0
-    if not parsed.session.records:
-        if chunk_claim is not None:
-            repository.record_filtered_lichess_game(chunk_claim)
-        return False, 0
-
-    headers = dict(parsed.headers)
-    if extra_headers:
-        for key, value in extra_headers.items():
-            if value is None:
-                continue
-            text = str(value).strip()
-            if text and not headers.get(key):
-                headers[key] = text
+    headers = dict(prepared.headers)
+    if prepared.initial_fen is None:
+        raise PGNImportError("Prepared Atomic PGN is missing its initial position")
     pseudo_headers = chess.pgn.Headers(headers)
     result = headers.get("Result", "*")
-    positions = [(rec.before_fen, rec.move_uci) for rec in parsed.session.records]
+    positions = list(prepared.positions)
     game_id, added = repository.add_game_with_positions(
         job_id=job_id,
         source_kind=source_kind,
@@ -249,10 +259,10 @@ def store_pgn_text(
         result=result,
         variant="Atomic",
         played_at=played_at(pseudo_headers),
-        pgn_hash=game_hash(pseudo_headers, parsed.initial_fen, positions),
+        pgn_hash=game_hash(pseudo_headers, prepared.initial_fen, positions),
         positions=[(ply, fen, move) for ply, (fen, move) in enumerate(positions, start=1)],
-        pgn=pgn_text,
-        explorer_history_known="FEN" not in parsed.headers,
+        pgn=prepared.source_text,
+        explorer_history_known="FEN" not in headers,
         white_elo=headers.get("WhiteElo"),
         black_elo=headers.get("BlackElo"),
         time_control=headers.get("TimeControl"),
@@ -260,8 +270,56 @@ def store_pgn_text(
         date_played=headers.get("UTCDate") or headers.get("Date"),
         bump_generation=bump_generation,
         chunk_claim=chunk_claim,
+        record_sequence=record_sequence if chunk_claim is not None else None,
+        source_record_sha256=(
+            prepared.source_record_sha256 if chunk_claim is not None else None
+        ),
     )
     return (game_id is not None), added
+
+
+def _prepare_pgn(
+    pgn_text: str,
+    *,
+    extra_headers: dict[str, str] | None = None,
+) -> _PreparedPGN:
+    from atomic_lab.review.pgn import PGNError, PGNFilteredError, parse_pgn
+
+    source_record_sha256 = hashlib.sha256(pgn_text.encode("utf-8")).hexdigest()
+    try:
+        parsed = parse_pgn(pgn_text)
+    except PGNFilteredError:
+        return _PreparedPGN(
+            pgn_text, source_record_sha256, "filtered"
+        )
+    except PGNError:
+        return _PreparedPGN(
+            pgn_text, source_record_sha256, "invalid"
+        )
+    if not parsed.session.records:
+        return _PreparedPGN(
+            pgn_text, source_record_sha256, "filtered"
+        )
+
+    headers = dict(parsed.headers)
+    if extra_headers:
+        for key, value in extra_headers.items():
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text and not headers.get(key):
+                headers[key] = text
+    positions = tuple(
+        (record.before_fen, record.move_uci) for record in parsed.session.records
+    )
+    return _PreparedPGN(
+        source_text=pgn_text,
+        source_record_sha256=source_record_sha256,
+        outcome="accepted",
+        headers=tuple(headers.items()),
+        initial_fen=parsed.initial_fen,
+        positions=positions,
+    )
 
 
 def store_atomic_game(
@@ -273,6 +331,7 @@ def store_atomic_game(
     source_game_id: str | None = None,
     bump_generation: bool = True,
     chunk_claim: LichessChunkClaim | None = None,
+    record_sequence: int | None = None,
 ) -> tuple[bool, int]:
     """Backward-compatible wrapper that stores an in-memory game.
 
@@ -288,6 +347,7 @@ def store_atomic_game(
         extra_headers=dict(game.headers),
         bump_generation=bump_generation,
         chunk_claim=chunk_claim,
+        record_sequence=record_sequence,
     )
 
 

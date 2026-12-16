@@ -1,13 +1,20 @@
 from __future__ import annotations
 
+import hashlib
 import threading
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import chess
 import chess.pgn
 import pytest
 
-from atomic_lab.importing.pgn_importer import PGNImportError, import_pgn_file
+from atomic_lab.importing.pgn_importer import (
+    PGNImportError,
+    _prepare_pgn,
+    import_pgn_file,
+    store_pgn_text,
+)
 from atomic_lab.storage.database import Database
 from atomic_lab.storage.repositories import ImportJobRecord, ImportRepository
 
@@ -169,3 +176,34 @@ def test_existing_job_requires_explicit_resume(tmp_path: Path) -> None:
 
         with pytest.raises(ValueError, match="resume"):
             import_pgn_file(path, database, job_id=job.id)
+
+
+def test_prepared_pgn_is_immutable_and_fingerprints_source_record() -> None:
+    source = _atomic_pgn("Alice")
+    prepared = _prepare_pgn(source)
+
+    assert prepared.outcome == "accepted"
+    assert prepared.source_text == source
+    assert prepared.source_record_sha256 == hashlib.sha256(
+        source.encode("utf-8")
+    ).hexdigest()
+    assert isinstance(prepared.headers, tuple)
+    assert isinstance(prepared.positions, tuple)
+    with pytest.raises(FrozenInstanceError):
+        prepared.outcome = "invalid"
+
+
+def test_record_sequence_requires_a_claim() -> None:
+    with Database(":memory:") as database:
+        database.migrate()
+        repository = ImportRepository(database)
+        job_id = repository.create_job("local_pgn", "legacy.pgn")
+
+        with pytest.raises(ValueError, match="requires a Lichess chunk claim"):
+            store_pgn_text(
+                _atomic_pgn("Alice"),
+                repository,
+                job_id=job_id,
+                source_kind="local_pgn",
+                record_sequence=1,
+            )

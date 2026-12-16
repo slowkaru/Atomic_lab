@@ -14,7 +14,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Mapping
 
-from atomic_lab.storage.database import Database
+from atomic_lab.storage.database import CROSS_PROCESS_WRITE_TIMEOUT, Database
 from atomic_lab.storage.process_lock import DatabaseProcessLock, mutex_name_for
 
 
@@ -220,7 +220,7 @@ class ImportJobRecord:
 
 LICHESS_RUN_SOURCE_KIND = "lichess_import_run"
 LICHESS_CHUNK_SOURCE_KIND = "lichess_import_chunk"
-LICHESS_CHECKPOINT_VERSION = 2
+LICHESS_CHECKPOINT_VERSION = 4
 DEFAULT_LICHESS_CHUNK_SIZE = 5_000
 LICHESS_CHUNK_STATES = frozenset(
     {
@@ -257,6 +257,43 @@ _LICHESS_PROGRESS_KEYS = (
     "valid_filtered",
     "invalid_rejected",
     "failed",
+)
+_LICHESS_RUN_CHECKPOINT_KEYS = frozenset(
+    {
+        "type",
+        "version",
+        "run_id",
+        "account",
+        "filters",
+        "chunk_target_size",
+        "total_games",
+    }
+)
+_LICHESS_CHUNK_CHECKPOINT_KEYS = frozenset(
+    {
+        "type",
+        "version",
+        "run_id",
+        "sequence",
+        "account",
+        "filters",
+        "chunk_target_size",
+        "chunk_limit",
+        "total_games",
+        "progress",
+        "retries",
+        "lease",
+        "resume_status",
+        "last_durable_imported",
+        "input_closed",
+        "input_games",
+        "cursor",
+        "cursor_state",
+        "legacy_cursor",
+        "last_outcome",
+        "recovered_at",
+        "recovered_abandoned_mutex",
+    }
 )
 _ACTIVE_CHUNK_CLAIMS: dict[object, threading.Thread] = {}
 _ACTIVE_CHUNK_CLAIMS_GUARD = threading.Lock()
@@ -313,10 +350,17 @@ class LichessChunkRecord:
     last_durable_imported: dict[str, Any] | None
     input_closed: bool
     input_games: int | None
+    cursor: int | None = 0
+    cursor_state: Literal["ready", "unreconciled_v2"] = "ready"
+    legacy_cursor: bool = False
 
     @property
     def status(self) -> str:
         return self.job.status
+
+    @property
+    def processable(self) -> bool:
+        return self.cursor_state == "ready"
 
 
 class _ChunkClaimLock:
@@ -672,15 +716,196 @@ class ImportRepository:
                 f"Import job {job.id} does not contain a {expected_type} checkpoint"
             )
         version = checkpoint.get("version")
-        if version != LICHESS_CHECKPOINT_VERSION:
+        if type(version) is not int or version not in {2, 3, LICHESS_CHECKPOINT_VERSION}:
             raise LichessImportCheckpointError(
                 f"Import job {job.id} uses unsupported checkpoint version {version!r}"
+            )
+        if version == 2:
+            if expected_type == "lichess_run":
+                if checkpoint.keys() != _LICHESS_RUN_CHECKPOINT_KEYS:
+                    raise LichessImportCheckpointError(
+                        f"Import job {job.id} has an invalid V2 Lichess run shape"
+                    )
+            elif expected_type == "lichess_chunk":
+                legacy_keys = _LICHESS_CHUNK_CHECKPOINT_KEYS - {
+                    "cursor",
+                    "cursor_state",
+                    "legacy_cursor",
+                    "last_outcome",
+                }
+                if not legacy_keys.issuperset(checkpoint.keys()) or not (
+                    legacy_keys - {"recovered_at", "recovered_abandoned_mutex"}
+                ).issubset(checkpoint.keys()):
+                    raise LichessImportCheckpointError(
+                        f"Import job {job.id} has an invalid V2 Lichess chunk shape"
+                    )
+            else:
+                raise LichessImportCheckpointError(
+                    f"Unknown Lichess checkpoint type {expected_type!r}"
+                )
+            checkpoint["version"] = LICHESS_CHECKPOINT_VERSION
+            if expected_type == "lichess_chunk":
+                if job.processed_games == 0:
+                    checkpoint["cursor"] = 0
+                    checkpoint["cursor_state"] = "ready"
+                    checkpoint["legacy_cursor"] = False
+                else:
+                    checkpoint["cursor"] = None
+                    checkpoint["cursor_state"] = "unreconciled_v2"
+                    checkpoint["legacy_cursor"] = False
+                checkpoint["last_outcome"] = None
+        elif expected_type == "lichess_run":
+            if checkpoint.keys() != _LICHESS_RUN_CHECKPOINT_KEYS:
+                raise LichessImportCheckpointError(
+                    f"Import job {job.id} has an invalid V{version} Lichess run shape"
+                )
+        elif expected_type == "lichess_chunk":
+            if version == 3:
+                checkpoint["cursor_state"] = "ready"
+            elif version == LICHESS_CHECKPOINT_VERSION:
+                # V4 checkpoints written before cursor_state was introduced
+                # have explicit cursors and retain their prior ready semantics.
+                checkpoint.setdefault("cursor_state", "ready")
+            allowed_keys = _LICHESS_CHUNK_CHECKPOINT_KEYS
+            required_keys = _LICHESS_CHUNK_CHECKPOINT_KEYS - {
+                "recovered_at",
+                "recovered_abandoned_mutex",
+            }
+            if version == 3:
+                required_keys = required_keys - {"cursor_state"}
+            if not allowed_keys.issuperset(checkpoint.keys()) or not required_keys.issubset(
+                checkpoint.keys()
+            ):
+                raise LichessImportCheckpointError(
+                    f"Import job {job.id} has an invalid V{version} Lichess chunk shape"
+                )
+        else:
+            raise LichessImportCheckpointError(
+                f"Unknown Lichess checkpoint type {expected_type!r}"
             )
         return checkpoint
 
     @staticmethod
     def _serialize_checkpoint(checkpoint: dict[str, Any]) -> str:
         return json.dumps(checkpoint, separators=(",", ":"), sort_keys=True)
+
+    @staticmethod
+    def _valid_record_fingerprint(value: object) -> bool:
+        return (
+            isinstance(value, str)
+            and len(value) == 64
+            and all(character in "0123456789abcdef" for character in value)
+        )
+
+    @staticmethod
+    def _operation_identity(**fields: Any) -> str:
+        serialized = json.dumps(fields, separators=(",", ":"), sort_keys=True)
+        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+    def _upgrade_checkpoint(
+        self,
+        connection: sqlite3.Connection,
+        job: ImportJobRecord,
+        expected_type: str,
+    ) -> ImportJobRecord:
+        try:
+            raw_checkpoint = json.loads(job.checkpoint or "")
+        except (TypeError, json.JSONDecodeError):
+            raw_checkpoint = None
+        if not isinstance(raw_checkpoint, dict):
+            self._checkpoint(job, expected_type)
+            raise AssertionError("checkpoint validation returned without a checkpoint")
+        version = raw_checkpoint.get("version")
+        needs_cursor_state = (
+            version == LICHESS_CHECKPOINT_VERSION
+            and expected_type == "lichess_chunk"
+            and "cursor_state" not in raw_checkpoint
+        )
+        if version not in {2, 3} and not needs_cursor_state:
+            return job
+
+        checkpoint = self._checkpoint(job, expected_type)
+        if expected_type == "lichess_run":
+            self._run_record(job)
+        else:
+            self._chunk_record(job)
+        if version == 3:
+            checkpoint["version"] = LICHESS_CHECKPOINT_VERSION
+            if (
+                expected_type == "lichess_chunk"
+                and checkpoint["cursor"] > 0
+                and checkpoint["last_outcome"] is not None
+            ):
+                checkpoint["last_outcome"] = None
+                checkpoint["legacy_cursor"] = True
+        elif (
+            version == 2
+            and expected_type == "lichess_chunk"
+            and job.status == "completed"
+        ):
+            # Completed V2 chunks are readable but their persisted record is immutable.
+            return job
+        serialized = self._serialize_checkpoint(checkpoint)
+        self._begin_immediate(connection)
+        cursor = connection.execute(
+            """
+            UPDATE import_jobs SET checkpoint = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND status = ? AND checkpoint = ?
+            """,
+            (serialized, job.id, job.status, job.checkpoint),
+        )
+        if cursor.rowcount == 1:
+            updated_row = connection.execute(
+                "SELECT * FROM import_jobs WHERE id = ?", (job.id,)
+            ).fetchone()
+            updated = self._job_from_row(updated_row)
+            assert updated is not None
+            if expected_type == "lichess_run":
+                self._run_record(updated)
+            else:
+                self._chunk_record(updated)
+            return updated
+
+        current = self._job_from_row(
+            connection.execute(
+                "SELECT * FROM import_jobs WHERE id = ?", (job.id,)
+            ).fetchone()
+        )
+        if current is None:
+            raise LichessImportCheckpointError(
+                f"Import job {job.id} disappeared during checkpoint migration"
+            )
+        if expected_type == "lichess_run":
+            self._run_record(current)
+        else:
+            self._chunk_record(current)
+        return current
+
+    def _upgrade_checkpoint_if_needed(
+        self, job: ImportJobRecord, expected_type: str
+    ) -> ImportJobRecord:
+        self._checkpoint(job, expected_type)
+        raw_checkpoint = json.loads(job.checkpoint or "")
+        if raw_checkpoint["version"] not in {2, 3} and not (
+            raw_checkpoint["version"] == LICHESS_CHECKPOINT_VERSION
+            and expected_type == "lichess_chunk"
+            and "cursor_state" not in raw_checkpoint
+        ):
+            return job
+        with self.database.transaction(
+            timeout=CROSS_PROCESS_WRITE_TIMEOUT
+        ) as connection:
+            self._begin_immediate(connection)
+            current = self._job_from_row(
+                connection.execute(
+                    "SELECT * FROM import_jobs WHERE id = ?", (job.id,)
+                ).fetchone()
+            )
+            if current is None:
+                raise LichessImportCheckpointError(
+                    f"Import job {job.id} disappeared during checkpoint migration"
+                )
+            return self._upgrade_checkpoint(connection, current, expected_type)
 
     @staticmethod
     def _validate_run_id(run_id: str | None) -> str:
@@ -744,6 +969,7 @@ class ImportRepository:
         if (
             not isinstance(checkpoint.get("run_id"), str)
             or not isinstance(checkpoint.get("account"), str)
+            or not checkpoint["account"].strip()
             or not isinstance(checkpoint.get("filters"), dict)
             or type(checkpoint.get("chunk_target_size")) is not int
             or checkpoint["chunk_target_size"] < 1
@@ -754,6 +980,8 @@ class ImportRepository:
                     or checkpoint["total_games"] < 0
                 )
             )
+            or job.total_games
+            != (checkpoint["total_games"] or 0)
         ):
             raise LichessImportCheckpointError(
                 f"Import job {job.id} has invalid Lichess run metadata"
@@ -789,6 +1017,8 @@ class ImportRepository:
             not isinstance(checkpoint.get("run_id"), str)
             or type(checkpoint.get("sequence")) is not int
             or checkpoint["sequence"] < 1
+            or not isinstance(checkpoint.get("account"), str)
+            or not checkpoint["account"].strip()
             or type(checkpoint.get("chunk_target_size")) is not int
             or checkpoint["chunk_target_size"] < 1
             or (
@@ -800,14 +1030,38 @@ class ImportRepository:
             )
             or type(checkpoint.get("retries")) is not int
             or checkpoint["retries"] < 0
+            or not isinstance(checkpoint.get("cursor_state"), str)
+            or checkpoint["cursor_state"] not in {"ready", "unreconciled_v2"}
+            or (
+                checkpoint["cursor_state"] == "ready"
+                and (
+                    type(checkpoint.get("cursor")) is not int
+                    or checkpoint["cursor"] < 0
+                    or checkpoint["cursor"] != job.processed_games
+                )
+            )
+            or (
+                checkpoint["cursor_state"] == "unreconciled_v2"
+                and (
+                    checkpoint.get("cursor") is not None
+                    or job.processed_games <= 0
+                    or checkpoint["legacy_cursor"]
+                    or checkpoint.get("last_outcome") is not None
+                )
+            )
+            or type(checkpoint.get("legacy_cursor")) is not bool
         ):
             raise LichessImportCheckpointError(
                 f"Import job {job.id} has invalid Lichess chunk metadata"
             )
         progress = checkpoint.get("progress")
-        if not isinstance(progress, dict) or any(
-            type(progress.get(key)) is not int or progress[key] < 0
-            for key in _LICHESS_PROGRESS_KEYS
+        if (
+            not isinstance(progress, dict)
+            or progress.keys() != set(_LICHESS_PROGRESS_KEYS)
+            or any(
+                type(progress.get(key)) is not int or progress[key] < 0
+                for key in _LICHESS_PROGRESS_KEYS
+            )
         ):
             raise LichessImportCheckpointError(
                 f"Import job {job.id} has invalid Lichess progress counters"
@@ -828,7 +1082,9 @@ class ImportRepository:
         lease = checkpoint.get("lease")
         if lease is not None and (
             not isinstance(lease, dict)
+            or lease.keys() != {"owner", "expires_at"}
             or not isinstance(lease.get("owner"), str)
+            or not lease["owner"]
             or type(lease.get("expires_at")) not in (int, float)
             or not math.isfinite(lease.get("expires_at"))
         ):
@@ -871,7 +1127,7 @@ class ImportRepository:
             raise LichessImportCheckpointError(
                 f"Import job {job.id} has an invalid resume state"
             )
-        if (
+        if checkpoint["cursor_state"] == "ready" and (
             job.imported_games != progress["db_committed"]
             or job.processed_games
             != progress["db_committed"]
@@ -908,7 +1164,7 @@ class ImportRepository:
             raise LichessImportCheckpointError(
                 f"Import job {job.id} has an invalid Lichess chunk limit"
             )
-        if input_closed and (
+        if checkpoint["cursor_state"] == "ready" and input_closed and (
             progress["ndjson_received"] != input_games
             or (
                 checkpoint["total_games"] is not None
@@ -921,12 +1177,116 @@ class ImportRepository:
         last_durable = checkpoint.get("last_durable_imported")
         if last_durable is not None and (
             not isinstance(last_durable, dict)
+            or last_durable.keys()
+            != {"database_game_id", "source_game_id", "played_at"}
             or type(last_durable.get("database_game_id")) is not int
+            or last_durable["database_game_id"] < 1
             or not isinstance(last_durable.get("source_game_id"), (str, type(None)))
             or type(last_durable.get("played_at")) not in (int, type(None))
         ):
             raise LichessImportCheckpointError(
                 f"Import job {job.id} has an invalid durable game checkpoint"
+            )
+        if checkpoint["cursor_state"] == "ready" and (
+            (last_durable is not None) != (progress["db_committed"] > 0)
+        ):
+            raise LichessImportCheckpointError(
+                f"Import job {job.id} has unreconciled durable-game metadata"
+            )
+        if (
+            (
+                "recovered_at" in checkpoint
+                and (
+                    type(checkpoint["recovered_at"]) not in (int, float)
+                    or not math.isfinite(checkpoint["recovered_at"])
+                )
+            )
+            or (
+                "recovered_abandoned_mutex" in checkpoint
+                and type(checkpoint["recovered_abandoned_mutex"]) is not bool
+            )
+            or (
+                ("recovered_at" in checkpoint)
+                != ("recovered_abandoned_mutex" in checkpoint)
+            )
+        ):
+            raise LichessImportCheckpointError(
+                f"Import job {job.id} has invalid recovery metadata"
+            )
+        last_outcome = checkpoint.get("last_outcome")
+        outcome_keys = {
+            "sequence",
+            "source_record_sha256",
+            "kind",
+            "stored",
+            "database_game_id",
+            "positions_added",
+        }
+        if checkpoint["version"] == LICHESS_CHECKPOINT_VERSION:
+            outcome_keys.add("operation_identity")
+        if checkpoint["cursor_state"] == "unreconciled_v2":
+            if last_outcome is not None:
+                raise LichessImportCheckpointError(
+                    f"Import job {job.id} has an outcome for an unreconciled V2 cursor"
+                )
+        elif checkpoint["cursor"] == 0:
+            if last_outcome is not None or checkpoint["legacy_cursor"]:
+                raise LichessImportCheckpointError(
+                    f"Import job {job.id} has an outcome without a committed cursor"
+                )
+        elif last_outcome is None:
+            if not checkpoint["legacy_cursor"]:
+                raise LichessImportCheckpointError(
+                    f"Import job {job.id} is missing its committed outcome"
+                )
+        elif (
+            checkpoint["legacy_cursor"]
+            or not isinstance(last_outcome, dict)
+            or last_outcome.keys() != outcome_keys
+            or type(last_outcome.get("sequence")) is not int
+            or last_outcome["sequence"] != checkpoint["cursor"]
+            or not ImportRepository._valid_record_fingerprint(
+                last_outcome.get("source_record_sha256")
+            )
+            or (
+                checkpoint["version"] == LICHESS_CHECKPOINT_VERSION
+                and not ImportRepository._valid_record_fingerprint(
+                    last_outcome.get("operation_identity")
+                )
+            )
+            or last_outcome.get("kind") not in {"accepted", "filtered", "invalid"}
+            or type(last_outcome.get("stored")) is not bool
+            or (
+                last_outcome.get("database_game_id") is not None
+                and (
+                    type(last_outcome["database_game_id"]) is not int
+                    or last_outcome["database_game_id"] < 1
+                )
+            )
+            or type(last_outcome.get("positions_added")) is not int
+            or last_outcome["positions_added"] < 0
+            or (
+                last_outcome["kind"] != "accepted"
+                and (last_outcome["stored"] or last_outcome["positions_added"])
+            )
+            or (
+                not last_outcome["stored"] and last_outcome["positions_added"] != 0
+            )
+            or (
+                last_outcome["stored"]
+                != (last_outcome.get("database_game_id") is not None)
+            )
+            or (
+                last_outcome["stored"]
+                and (
+                    last_durable is None
+                    or last_durable["database_game_id"]
+                    != last_outcome["database_game_id"]
+                )
+            )
+        ):
+            raise LichessImportCheckpointError(
+                f"Import job {job.id} has an invalid committed outcome"
             )
         return LichessChunkRecord(
             job=job,
@@ -935,12 +1295,15 @@ class ImportRepository:
             chunk_target_size=checkpoint["chunk_target_size"],
             total_games=checkpoint["total_games"],
             progress=dict(progress),
-            retries=checkpoint.get("retries", 0),
+            retries=checkpoint["retries"],
             lease_owner=lease.get("owner") if lease else None,
             lease_expires_at=lease.get("expires_at") if lease else None,
             last_durable_imported=last_durable,
             input_closed=input_closed,
             input_games=input_games,
+            cursor=checkpoint["cursor"],
+            cursor_state=checkpoint["cursor_state"],
+            legacy_cursor=checkpoint["legacy_cursor"],
         )
 
     def create_lichess_run(
@@ -994,6 +1357,9 @@ class ImportRepository:
             if row is not None:
                 existing = self._job_from_row(row)
                 assert existing is not None
+                existing = self._upgrade_checkpoint(
+                    connection, existing, "lichess_run"
+                )
                 current = self._run_record(existing)
                 if (
                     current.account != account
@@ -1036,8 +1402,11 @@ class ImportRepository:
                     self._run_source_name(normalized_run_id),
                 ),
             ).fetchone()
-        job = self._job_from_row(row)
-        return self._run_record(job) if job is not None else None
+            job = self._job_from_row(row)
+        if job is None:
+            return None
+        job = self._upgrade_checkpoint_if_needed(job, "lichess_run")
+        return self._run_record(job)
 
     def set_lichess_run_total(
         self, run_id: str, total_games: int
@@ -1060,6 +1429,7 @@ class ImportRepository:
             job = self._job_from_row(row)
             if job is None:
                 raise KeyError(f"Lichess import run not found: {normalized_run_id}")
+            job = self._upgrade_checkpoint(connection, job, "lichess_run")
             current = self._run_record(job)
             if job.status == "completed":
                 raise ValueError("Completed Lichess import runs are immutable")
@@ -1073,9 +1443,17 @@ class ImportRepository:
                     f"{self._run_source_name(normalized_run_id)}:chunk:%",
                 ),
             ).fetchall()
-            chunk_jobs = [self._job_from_row(item) for item in chunks]
+            chunk_jobs = [
+                self._upgrade_checkpoint(connection, chunk_job, "lichess_chunk")
+                for item in chunks
+                if (chunk_job := self._job_from_row(item)) is not None
+            ]
+            if any(not self._chunk_record(item).processable for item in chunk_jobs):
+                raise ValueError(
+                    "Cannot update a Lichess run with an unreconciled V2 chunk cursor"
+                )
             max_sequence = max(
-                (self._chunk_record(item).sequence for item in chunk_jobs if item is not None),
+                (self._chunk_record(item).sequence for item in chunk_jobs),
                 default=0,
             )
             max_chunks = (total_games + current.chunk_target_size - 1) // current.chunk_target_size
@@ -1095,8 +1473,6 @@ class ImportRepository:
             if cursor.rowcount != 1:
                 raise RuntimeError("Lichess import run changed during total update")
             for chunk_job in chunk_jobs:
-                if chunk_job is None:
-                    continue
                 chunk = self._chunk_record(chunk_job)
                 chunk_limit = min(
                     current.chunk_target_size,
@@ -1126,19 +1502,22 @@ class ImportRepository:
                     continue
                 chunk_checkpoint["total_games"] = total_games
                 chunk_checkpoint["chunk_limit"] = chunk_limit
-                connection.execute(
+                update = connection.execute(
                     """
                     UPDATE import_jobs SET total_games = ?, checkpoint = ?,
                         updated_at = CURRENT_TIMESTAMP
-                    WHERE id = ? AND checkpoint = ?
+                    WHERE id = ? AND status = ? AND checkpoint = ?
                     """,
                     (
                         chunk_limit,
                         self._serialize_checkpoint(chunk_checkpoint),
                         chunk_job.id,
+                        chunk_job.status,
                         chunk_job.checkpoint,
                     ),
                 )
+                if update.rowcount != 1:
+                    raise RuntimeError("Lichess chunk changed during total update")
             updated = self._job_from_row(
                 connection.execute(
                     "SELECT * FROM import_jobs WHERE id = ?", (job.id,)
@@ -1166,6 +1545,9 @@ class ImportRepository:
             run_job = self._job_from_row(run_row)
             if run_job is None:
                 raise KeyError(f"Lichess import run not found: {normalized_run_id}")
+            run_job = self._upgrade_checkpoint(
+                connection, run_job, "lichess_run"
+            )
             run = self._run_record(run_job)
             if run_job.status == "completed":
                 raise ValueError("Completed Lichess import runs cannot create chunks")
@@ -1183,6 +1565,9 @@ class ImportRepository:
             for chunk_row in chunk_rows:
                 chunk_job = self._job_from_row(chunk_row)
                 assert chunk_job is not None
+                chunk_job = self._upgrade_checkpoint(
+                    connection, chunk_job, "lichess_chunk"
+                )
                 chunk = self._chunk_record(chunk_job)
                 if chunk.sequence in existing:
                     raise LichessImportCheckpointError(
@@ -1190,6 +1575,10 @@ class ImportRepository:
                         f"for run {normalized_run_id}"
                     )
                 existing[chunk.sequence] = chunk_job
+                if not chunk.processable:
+                    raise ValueError(
+                        "Cannot create a Lichess chunk after an unreconciled V2 cursor"
+                    )
             next_sequence = max(existing, default=0) + 1
             selected = next_sequence if sequence is None else sequence
             if type(selected) is not int or selected < 1:
@@ -1237,6 +1626,10 @@ class ImportRepository:
                 "last_durable_imported": None,
                 "input_closed": False,
                 "input_games": None,
+                "cursor": 0,
+                "cursor_state": "ready",
+                "legacy_cursor": False,
+                "last_outcome": None,
             }
             cursor = connection.execute(
                 """
@@ -1252,13 +1645,16 @@ class ImportRepository:
                 ),
             )
             if run_job.status == "queued":
-                connection.execute(
+                updated_run = connection.execute(
                     """
                     UPDATE import_jobs SET status = 'running',
-                        updated_at = CURRENT_TIMESTAMP WHERE id = ?
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND status = ? AND checkpoint = ?
                     """,
-                    (run_job.id,),
+                    (run_job.id, run_job.status, run_job.checkpoint),
                 )
+                if updated_run.rowcount != 1:
+                    raise RuntimeError("Lichess import run changed while creating a chunk")
             chunk_job = self._job_from_row(
                 connection.execute(
                     "SELECT * FROM import_jobs WHERE id = ?", (cursor.lastrowid,)
@@ -1268,9 +1664,14 @@ class ImportRepository:
             return self._chunk_record(chunk_job)
 
     def get_lichess_chunk(self, job_id: int) -> LichessChunkRecord | None:
-        job = self.get_job(job_id)
+        with self.database.shared_read() as connection:
+            row = connection.execute(
+                "SELECT * FROM import_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            job = self._job_from_row(row)
         if job is None or job.source_kind != LICHESS_CHUNK_SOURCE_KIND:
             return None
+        job = self._upgrade_checkpoint_if_needed(job, "lichess_chunk")
         return self._chunk_record(job)
 
     def list_lichess_chunks(self, run_id: str) -> list[LichessChunkRecord]:
@@ -1287,7 +1688,12 @@ class ImportRepository:
                     f"{self._run_source_name(normalized_run_id)}:chunk:%",
                 ),
             ).fetchall()
-        chunks = [self._chunk_record(self._job_from_row(row)) for row in rows]
+        jobs = [
+            self._upgrade_checkpoint_if_needed(job, "lichess_chunk")
+            for row in rows
+            if (job := self._job_from_row(row)) is not None
+        ]
+        chunks = [self._chunk_record(job) for job in jobs]
         sequences = [chunk.sequence for chunk in chunks]
         if len(sequences) != len(set(sequences)):
             raise LichessImportCheckpointError(
@@ -1305,7 +1711,12 @@ class ImportRepository:
                 """,
                 (LICHESS_CHUNK_SOURCE_KIND,),
             ).fetchall()
-        return [self._chunk_record(self._job_from_row(row)) for row in rows]
+        jobs = [
+            self._upgrade_checkpoint_if_needed(job, "lichess_chunk")
+            for row in rows
+            if (job := self._job_from_row(row)) is not None
+        ]
+        return [self._chunk_record(job) for job in jobs]
 
     def list_unfinished_lichess_runs(self) -> list[LichessRunRecord]:
         with self.database.shared_read() as connection:
@@ -1317,7 +1728,12 @@ class ImportRepository:
                 """,
                 (LICHESS_RUN_SOURCE_KIND,),
             ).fetchall()
-        return [self._run_record(self._job_from_row(row)) for row in rows]
+        jobs = [
+            self._upgrade_checkpoint_if_needed(job, "lichess_run")
+            for row in rows
+            if (job := self._job_from_row(row)) is not None
+        ]
+        return [self._run_record(job) for job in jobs]
 
     def finish_lichess_run(
         self, run_id: str, *, total_games: int | None = None
@@ -1340,6 +1756,7 @@ class ImportRepository:
             job = self._job_from_row(row)
             if job is None:
                 raise KeyError(f"Lichess import run not found: {normalized_run_id}")
+            job = self._upgrade_checkpoint(connection, job, "lichess_run")
             run = self._run_record(job)
             if job.status == "completed":
                 if total_games is not None and total_games != run.total_games:
@@ -1365,10 +1782,19 @@ class ImportRepository:
                     f"{self._run_source_name(normalized_run_id)}:chunk:%",
                 ),
             ).fetchall()
+            chunk_jobs = [
+                self._upgrade_checkpoint(connection, chunk_job, "lichess_chunk")
+                for item in chunks
+                if (chunk_job := self._job_from_row(item)) is not None
+            ]
             records = sorted(
-                (self._chunk_record(self._job_from_row(item)) for item in chunks),
+                (self._chunk_record(chunk_job) for chunk_job in chunk_jobs),
                 key=lambda chunk: chunk.sequence,
             )
+            if any(not chunk.processable for chunk in records):
+                raise ValueError(
+                    "Cannot finish a Lichess run with an unreconciled V2 chunk cursor"
+                )
             if any(chunk.status != "completed" for chunk in records):
                 raise ValueError("Every Lichess chunk must be completed before its run")
             if [chunk.sequence for chunk in records] != list(
@@ -1443,6 +1869,10 @@ class ImportRepository:
         if job is None or job.source_kind != LICHESS_CHUNK_SOURCE_KIND:
             return None
         chunk = self._chunk_record(job)
+        if chunk.status == "completed":
+            return None
+        if not chunk.processable:
+            raise ValueError("Cannot claim a chunk with an unreconciled V2 cursor")
         claim_lock: _ChunkClaimLock | None = None
         abandoned = False
         if self.database.path == Path(":memory:"):
@@ -1484,9 +1914,16 @@ class ImportRepository:
                 current_job = self._job_from_row(row)
                 if current_job is None or current_job.source_kind != LICHESS_CHUNK_SOURCE_KIND:
                     return None
+                current_job = self._upgrade_checkpoint(
+                    connection, current_job, "lichess_chunk"
+                )
                 current = self._chunk_record(current_job)
                 if current.status == "completed":
                     return None
+                if not current.processable:
+                    raise ValueError(
+                        "Cannot claim a chunk with an unreconciled V2 cursor"
+                    )
                 if current.status not in {
                     "queued",
                     "paused",
@@ -1564,9 +2001,13 @@ class ImportRepository:
         job = self._job_from_row(row)
         if job is None or job.source_kind != LICHESS_CHUNK_SOURCE_KIND:
             raise ValueError("Lichess chunk disappeared")
+        job = self._upgrade_checkpoint(connection, job, "lichess_chunk")
+        self._chunk_record(job)
         checkpoint = self._checkpoint(job, "lichess_chunk")
         if job.status == "completed":
             raise ValueError("Completed Lichess chunks are immutable")
+        if not self._chunk_record(job).processable:
+            raise ValueError("Cannot process a chunk with an unreconciled V2 cursor")
         lease = checkpoint.get("lease")
         if (
             not isinstance(lease, dict)
@@ -1592,6 +2033,119 @@ class ImportRepository:
             raise ValueError("No unaccounted NDJSON record is available for this game")
         if job.processed_games >= expected:
             raise ValueError("Lichess chunk has no remaining game capacity")
+
+    @staticmethod
+    def _resolve_lichess_sequence(
+        checkpoint: dict[str, Any],
+        *,
+        sequence: int | None,
+        source_record_sha256: str | None,
+        operation_identity: str,
+        kind: str,
+    ) -> tuple[int, dict[str, Any] | None]:
+        if checkpoint.get("cursor_state", "ready") != "ready":
+            raise ValueError("Cannot resolve a record sequence for an unreconciled V2 cursor")
+        if not ImportRepository._valid_record_fingerprint(source_record_sha256):
+            raise ValueError("source_record_sha256 must be a lowercase SHA-256 digest")
+        if not ImportRepository._valid_record_fingerprint(operation_identity):
+            raise ValueError("operation_identity must be a lowercase SHA-256 digest")
+        cursor = checkpoint["cursor"]
+        if sequence is None:
+            return cursor + 1, None
+        if type(sequence) is not int:
+            raise ValueError("Lichess record sequence must be an integer")
+        if sequence < cursor:
+            raise ValueError("Lichess record sequence is stale")
+        if sequence == cursor:
+            last_outcome = checkpoint["last_outcome"]
+            if (
+                source_record_sha256 is not None
+                and last_outcome is not None
+                and last_outcome["source_record_sha256"] == source_record_sha256
+            ):
+                if last_outcome["kind"] != kind:
+                    raise ValueError(
+                        "Lichess record retry has a different outcome kind"
+                    )
+                if last_outcome["operation_identity"] != operation_identity:
+                    raise ValueError(
+                        "Lichess record retry has a different operation identity"
+                    )
+                return sequence, last_outcome
+            raise ValueError("Lichess record sequence is stale")
+        if sequence > cursor + 1:
+            raise ValueError("Lichess record sequence has a gap")
+        if sequence < 1:
+            raise ValueError("Lichess record sequence must be positive")
+        return sequence, None
+
+    def _commit_lichess_outcome(
+        self,
+        connection: sqlite3.Connection,
+        job: ImportJobRecord,
+        checkpoint: dict[str, Any],
+        *,
+        sequence: int,
+        source_record_sha256: str,
+        operation_identity: str,
+        kind: str,
+        stored: bool,
+        positions_added: int,
+        database_game_id: int | None = None,
+        source_game_id: str | None = None,
+        played_at: int | None = None,
+    ) -> None:
+        if checkpoint.get("cursor_state", "ready") != "ready":
+            raise ValueError("Cannot commit an outcome for an unreconciled V2 cursor")
+        progress = checkpoint["progress"]
+        counters = {
+            "processed_games": job.processed_games + 1,
+            "imported_games": job.imported_games,
+            "skipped_games": job.skipped_games,
+            "positions_added": job.positions_added,
+        }
+        if kind == "accepted":
+            progress["parsed"] += 1
+            progress["accepted_atomic"] += 1
+            if stored:
+                progress["db_committed"] += 1
+                counters["imported_games"] += 1
+                counters["positions_added"] += positions_added
+                checkpoint["last_durable_imported"] = {
+                    "database_game_id": database_game_id,
+                    "source_game_id": source_game_id,
+                    "played_at": played_at,
+                }
+            else:
+                progress["duplicate_skipped"] += 1
+                counters["skipped_games"] += 1
+        elif kind == "filtered":
+            progress["parsed"] += 1
+            progress["valid_filtered"] += 1
+            counters["skipped_games"] += 1
+        elif kind == "invalid":
+            progress["invalid_rejected"] += 1
+            counters["skipped_games"] += 1
+        else:
+            raise ValueError(f"Unknown Lichess outcome kind: {kind!r}")
+
+        checkpoint["cursor"] = sequence
+        checkpoint["legacy_cursor"] = False
+        checkpoint["last_outcome"] = {
+            "sequence": sequence,
+            "source_record_sha256": source_record_sha256,
+            "operation_identity": operation_identity,
+            "kind": kind,
+            "stored": stored,
+            "database_game_id": database_game_id if stored else None,
+            "positions_added": positions_added,
+        }
+        self._save_claimed_chunk(
+            connection,
+            job,
+            checkpoint,
+            counters=counters,
+        )
 
     @staticmethod
     def _save_claimed_chunk(
@@ -1805,24 +2359,41 @@ class ImportRepository:
             return self._chunk_record(updated)
 
     def _record_invalid_lichess_game(
-        self, claim: LichessChunkClaim
+        self,
+        claim: LichessChunkClaim,
+        *,
+        sequence: int | None = None,
+        source_record_sha256: str | None = None,
     ) -> LichessChunkRecord:
+        if not self._valid_record_fingerprint(source_record_sha256):
+            raise ValueError("source_record_sha256 must be a lowercase SHA-256 digest")
+        operation_identity = self._operation_identity(kind="invalid")
         now = time.time()
         with self.database.transaction(timeout=None) as connection:
             self._begin_immediate(connection)
             job, checkpoint = self._claimed_chunk_in_transaction(
                 connection, claim, now=now
             )
+            sequence, replay = self._resolve_lichess_sequence(
+                checkpoint,
+                sequence=sequence,
+                source_record_sha256=source_record_sha256,
+                operation_identity=operation_identity,
+                kind="invalid",
+            )
+            if replay is not None:
+                return self._chunk_record(job)
             self._ensure_game_accountable(job, checkpoint)
-            checkpoint["progress"]["invalid_rejected"] += 1
-            self._save_claimed_chunk(
+            self._commit_lichess_outcome(
                 connection,
                 job,
                 checkpoint,
-                counters={
-                    "processed_games": job.processed_games + 1,
-                    "skipped_games": job.skipped_games + 1,
-                },
+                sequence=sequence,
+                source_record_sha256=source_record_sha256,
+                operation_identity=operation_identity,
+                kind="invalid",
+                stored=False,
+                positions_added=0,
             )
             updated = self._job_from_row(
                 connection.execute(
@@ -1833,25 +2404,41 @@ class ImportRepository:
             return self._chunk_record(updated)
 
     def _record_filtered_lichess_game(
-        self, claim: LichessChunkClaim
+        self,
+        claim: LichessChunkClaim,
+        *,
+        sequence: int | None = None,
+        source_record_sha256: str | None = None,
     ) -> LichessChunkRecord:
+        if not self._valid_record_fingerprint(source_record_sha256):
+            raise ValueError("source_record_sha256 must be a lowercase SHA-256 digest")
+        operation_identity = self._operation_identity(kind="filtered")
         now = time.time()
         with self.database.transaction(timeout=None) as connection:
             self._begin_immediate(connection)
             job, checkpoint = self._claimed_chunk_in_transaction(
                 connection, claim, now=now
             )
+            sequence, replay = self._resolve_lichess_sequence(
+                checkpoint,
+                sequence=sequence,
+                source_record_sha256=source_record_sha256,
+                operation_identity=operation_identity,
+                kind="filtered",
+            )
+            if replay is not None:
+                return self._chunk_record(job)
             self._ensure_game_accountable(job, checkpoint)
-            checkpoint["progress"]["parsed"] += 1
-            checkpoint["progress"]["valid_filtered"] += 1
-            self._save_claimed_chunk(
+            self._commit_lichess_outcome(
                 connection,
                 job,
                 checkpoint,
-                counters={
-                    "processed_games": job.processed_games + 1,
-                    "skipped_games": job.skipped_games + 1,
-                },
+                sequence=sequence,
+                source_record_sha256=source_record_sha256,
+                operation_identity=operation_identity,
+                kind="filtered",
+                stored=False,
+                positions_added=0,
             )
             updated = self._job_from_row(
                 connection.execute(
@@ -1862,20 +2449,36 @@ class ImportRepository:
             return self._chunk_record(updated)
 
     def record_invalid_lichess_game(
-        self, claim: LichessChunkClaim
+        self,
+        claim: LichessChunkClaim,
+        *,
+        sequence: int | None = None,
+        source_record_sha256: str | None = None,
     ) -> LichessChunkRecord:
         claim._assert_thread()
         if claim.repository.database is not self.database:
             raise ValueError("Lichess chunk claim belongs to a different database")
-        return self._record_invalid_lichess_game(claim)
+        return self._record_invalid_lichess_game(
+            claim,
+            sequence=sequence,
+            source_record_sha256=source_record_sha256,
+        )
 
     def record_filtered_lichess_game(
-        self, claim: LichessChunkClaim
+        self,
+        claim: LichessChunkClaim,
+        *,
+        sequence: int | None = None,
+        source_record_sha256: str | None = None,
     ) -> LichessChunkRecord:
         claim._assert_thread()
         if claim.repository.database is not self.database:
             raise ValueError("Lichess chunk claim belongs to a different database")
-        return self._record_filtered_lichess_game(claim)
+        return self._record_filtered_lichess_game(
+            claim,
+            sequence=sequence,
+            source_record_sha256=source_record_sha256,
+        )
 
     def create_job(
         self,
@@ -2051,7 +2654,10 @@ class ImportRepository:
         date_played: str | None = None,
         bump_generation: bool = True,
         chunk_claim: LichessChunkClaim | None = None,
+        record_sequence: int | None = None,
+        source_record_sha256: str | None = None,
     ) -> tuple[int | None, int]:
+        operation_identity: str | None = None
         if chunk_claim is not None:
             chunk_claim._assert_thread()
             if chunk_claim.repository.database is not self.database:
@@ -2060,16 +2666,65 @@ class ImportRepository:
                 raise ValueError(
                     "A Lichess chunk claim must store its own Lichess API game"
                 )
-        with self.database.transaction() as connection:
+            if not self._valid_record_fingerprint(source_record_sha256):
+                raise ValueError(
+                    "source_record_sha256 must be a lowercase SHA-256 digest"
+                )
+            positions = list(positions)
+            operation_identity = self._operation_identity(
+                kind="accepted",
+                job_id=job_id,
+                source_kind=source_kind,
+                source_game_id=source_game_id,
+                white=white,
+                black=black,
+                result=result,
+                variant=variant,
+                played_at=played_at,
+                pgn_hash=pgn_hash,
+                positions=positions,
+                pgn=pgn,
+                explorer_history_known=explorer_history_known,
+                white_elo=white_elo,
+                black_elo=black_elo,
+                time_control=time_control,
+                site=site,
+                date_played=date_played,
+                bump_generation=bump_generation,
+            )
+        transaction = (
+            self.database.transaction(timeout=CROSS_PROCESS_WRITE_TIMEOUT)
+            if chunk_claim is not None
+            else self.database.transaction()
+        )
+        with transaction as connection:
             claim_job: ImportJobRecord | None = None
             claim_checkpoint: dict[str, Any] | None = None
+            outcome_sequence: int | None = None
             if chunk_claim is not None:
+                assert operation_identity is not None
                 self._begin_immediate(connection)
                 claim_job, claim_checkpoint = self._claimed_chunk_in_transaction(
                     connection, chunk_claim, now=time.time()
                 )
+                outcome_sequence, replay = self._resolve_lichess_sequence(
+                    claim_checkpoint,
+                    sequence=record_sequence,
+                    source_record_sha256=source_record_sha256,
+                    operation_identity=operation_identity,
+                    kind="accepted",
+                )
+                if replay is not None:
+                    return (
+                        replay["database_game_id"],
+                        replay["positions_added"],
+                    )
                 self._ensure_game_accountable(claim_job, claim_checkpoint)
             else:
+                if record_sequence is not None or source_record_sha256 is not None:
+                    raise ValueError(
+                        "Lichess sequence metadata requires a chunk claim"
+                    )
                 self._assert_legacy_job(connection, job_id)
             cursor = connection.execute(
                 """
@@ -2139,30 +2794,24 @@ class ImportRepository:
                     connection, game_id, bump_generation=bump_generation
                 )
             if chunk_claim is not None:
-                assert claim_job is not None and claim_checkpoint is not None
-                progress = claim_checkpoint["progress"]
-                progress["parsed"] += 1
-                progress["accepted_atomic"] += 1
-                counters = {
-                    "processed_games": claim_job.processed_games + 1,
-                    "imported_games": claim_job.imported_games + int(is_new),
-                    "skipped_games": claim_job.skipped_games + int(not is_new),
-                    "positions_added": claim_job.positions_added + added_positions,
-                }
-                if is_new:
-                    progress["db_committed"] += 1
-                    claim_checkpoint["last_durable_imported"] = {
-                        "database_game_id": game_id,
-                        "source_game_id": source_game_id,
-                        "played_at": played_at,
-                    }
-                else:
-                    progress["duplicate_skipped"] += 1
-                self._save_claimed_chunk(
+                assert (
+                    claim_job is not None
+                    and claim_checkpoint is not None
+                    and outcome_sequence is not None
+                )
+                self._commit_lichess_outcome(
                     connection,
                     claim_job,
                     claim_checkpoint,
-                    counters=counters,
+                    sequence=outcome_sequence,
+                    source_record_sha256=source_record_sha256,
+                    operation_identity=operation_identity,
+                    kind="accepted",
+                    stored=is_new,
+                    positions_added=added_positions,
+                    database_game_id=game_id if is_new else None,
+                    source_game_id=source_game_id,
+                    played_at=played_at,
                 )
             return (game_id if is_new else None), added_positions
 
