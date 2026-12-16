@@ -170,8 +170,8 @@ class ExplorePage(QWidget):
 
     def _build_ui(self) -> None:
         root = page_root(self)
-        root.setContentsMargins(8, 5, 8, 5)
-        root.setSpacing(5)
+        root.setContentsMargins(8, 3, 8, 3)
+        root.setSpacing(3)
         header, header_layout = page_header(
             "Atomic Explorer",
             "Search imported Atomic games by position. W/D/L excludes unknown results.",
@@ -673,10 +673,13 @@ class ExplorePage(QWidget):
     ) -> None:
         filter_toolbar = QFrame(self)
         filter_toolbar.setObjectName("Panel")
+        filter_toolbar.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum
+        )
         filter_grid = QGridLayout(filter_toolbar)
-        filter_grid.setContentsMargins(10, 8, 10, 8)
+        filter_grid.setContentsMargins(10, 4, 10, 4)
         filter_grid.setHorizontalSpacing(8)
-        filter_grid.setVerticalSpacing(4)
+        filter_grid.setVerticalSpacing(3)
 
         def field(title: str, control: QWidget, minimum_width: int) -> QWidget:
             container = QWidget(filter_toolbar)
@@ -735,6 +738,13 @@ class ExplorePage(QWidget):
         actions_layout.addWidget(self.refresh_button)
         actions_layout.addWidget(self.clear_filters_button)
 
+        fen_controls = QWidget(filter_toolbar)
+        fen_layout = QHBoxLayout(fen_controls)
+        fen_layout.setContentsMargins(0, 0, 0, 0)
+        fen_layout.setSpacing(5)
+        fen_layout.addWidget(self.fen_edit, 1)
+        fen_layout.addWidget(self.load_fen_button)
+
         self._filter_groups = [
             field("Player", self.player_filter, 135),
             field("Opponent", self.opponent_filter, 135),
@@ -745,6 +755,7 @@ class ExplorePage(QWidget):
             field("Platform", self.source_filter, 110),
             field("Games to check", limit_group, 130),
             field("Actions", actions, 150),
+            field("Atomic FEN", fen_controls, 190),
         ]
         root.removeItem(filter_row)
         root.removeItem(date_row)
@@ -812,6 +823,9 @@ class ExplorePage(QWidget):
         self.fen_status.hide()
         controls_toolbar = QWidget(self)
         controls_toolbar.setObjectName("ExplorerControlsToolbar")
+        controls_toolbar.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum
+        )
         controls_grid = QGridLayout(controls_toolbar)
         controls_grid.setContentsMargins(0, 0, 0, 0)
         controls_grid.setHorizontalSpacing(8)
@@ -822,11 +836,34 @@ class ExplorePage(QWidget):
         self.controls_layout = controls_grid
         self._relayout_controls_toolbar()
 
-        fen_row = QHBoxLayout()
-        fen_row.setSpacing(5)
-        fen_row.addWidget(self.fen_edit, 1)
-        fen_row.addWidget(self.load_fen_button)
-        board_layout.addLayout(fen_row)
+        root.removeWidget(filter_toolbar)
+        root.removeWidget(controls_toolbar)
+        self.toolbar_scroll = QScrollArea(self)
+        self.toolbar_scroll.setObjectName("ExplorerToolbarScroll")
+        self.toolbar_scroll.setWidgetResizable(True)
+        self.toolbar_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.toolbar_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        self.toolbar_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.toolbar_scroll.setMinimumSize(0, 0)
+        toolbar_content = QWidget()
+        toolbar_content.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        toolbar_layout = QVBoxLayout(toolbar_content)
+        toolbar_layout.setContentsMargins(0, 0, 0, 0)
+        toolbar_layout.setSpacing(3)
+        toolbar_layout.addWidget(filter_toolbar)
+        toolbar_layout.addWidget(controls_toolbar)
+        self.toolbar_scroll.setWidget(toolbar_content)
+        self.toolbar_scroll.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum
+        )
+        self.toolbar_scroll.setMaximumHeight(toolbar_layout.sizeHint().height())
+        root.insertWidget(1, self.toolbar_scroll)
 
         for item_index in reversed(range(sample_controls.count())):
             item = sample_controls.takeAt(item_index)
@@ -892,6 +929,9 @@ class ExplorePage(QWidget):
         if hasattr(self, "filter_toolbar"):
             self._relayout_filter_toolbar()
             self._relayout_controls_toolbar()
+            self.toolbar_scroll.setMaximumHeight(
+                self.toolbar_scroll.widget().layout().sizeHint().height()
+            )
 
     def _filters(self) -> ExplorerFilters:
         return ExplorerFilters(
