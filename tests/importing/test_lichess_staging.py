@@ -679,6 +679,41 @@ def test_uncheckpointed_trailing_bytes_are_left_untouched(tmp_path: Path) -> Non
     assert partial_after[len(partial_before):] == trailing + b"\n"
 
 
+def test_partial_record_reader_yields_only_durable_prefix(tmp_path: Path) -> None:
+    writer = _writer(tmp_path)
+    first = _record("first", pgn='[Event "first"]\n\n1. e4 *\n')
+    second = _record("second", pgn='[Event "second"]\n\n1. d4 *\n')
+    writer.write_record(first)
+    checkpoint = writer.flush_checkpoint()
+    writer.write_record(second)
+    writer.abort()
+    before = writer.layout.partial_path.read_bytes()
+
+    records = list(staging.iter_partial_staging_records(writer.layout, checkpoint))
+
+    assert [(record.id, record.createdAt, record.pgn) for record in records] == [
+        (first["id"], first["createdAt"], first["pgn"])
+    ]
+    assert writer.layout.partial_path.read_bytes() == before
+
+
+def test_partial_record_reader_rejects_corrupt_prefix_without_mutation(
+    tmp_path: Path,
+) -> None:
+    writer = _writer(tmp_path)
+    writer.write_record(_record("durable"))
+    checkpoint = writer.flush_checkpoint()
+    writer.abort()
+    original = writer.layout.partial_path.read_bytes()
+    corrupted = original.replace(b"durable", b"mutated", 1)
+    writer.layout.partial_path.write_bytes(corrupted)
+
+    with pytest.raises(staging.StagingVerificationError, match="SHA-256"):
+        list(staging.iter_partial_staging_records(writer.layout, checkpoint))
+
+    assert writer.layout.partial_path.read_bytes() == corrupted
+
+
 def test_resume_verifies_then_truncates_only_trailing_bytes(tmp_path: Path) -> None:
     writer = _writer(tmp_path)
     writer.write_record(_record("checkpointed"))

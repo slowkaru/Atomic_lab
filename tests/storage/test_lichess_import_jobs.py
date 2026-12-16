@@ -15,6 +15,7 @@ import chess
 import chess.pgn
 import pytest
 
+import atomic_lab.importing.lichess_staging as staging
 from atomic_lab.importing.pgn_importer import store_atomic_game, store_pgn_text
 from atomic_lab.storage.database import Database
 from atomic_lab.storage.repositories import (
@@ -81,6 +82,53 @@ def _import_state(database: Database, job_id: int) -> tuple[object, ...]:
     )
 
 
+def _as_legacy_run_checkpoint(
+    checkpoint: dict[str, object], version: int
+) -> dict[str, object]:
+    for key in (
+        "export_identity",
+        "observed_source_records",
+        "stream_termination",
+        "stream_complete",
+        "legacy_unreconciled",
+    ):
+        checkpoint.pop(key, None)
+    checkpoint["version"] = version
+    return checkpoint
+
+
+def _as_legacy_chunk_checkpoint(
+    checkpoint: dict[str, object], version: int
+) -> dict[str, object]:
+    checkpoint.pop("staging_checkpoint", None)
+    checkpoint.pop("staging_reconciliation", None)
+    checkpoint["version"] = version
+    if version == 2:
+        for key in ("cursor", "cursor_state", "legacy_cursor", "last_outcome"):
+            checkpoint.pop(key, None)
+    return checkpoint
+
+
+def _export_identity(
+    account: str = "Alice", *, until: int = 1_800_000_000_000, maximum: int | None = None
+) -> dict[str, object]:
+    return {
+        "account": account,
+        "since": None,
+        "until": until,
+        "sort": "dateDesc",
+        "performance_type": "atomic",
+        "pgn_in_json": True,
+        "tags": True,
+        "moves": True,
+        "clocks": False,
+        "evals": False,
+        "ongoing": False,
+        "finished": True,
+        "user_maximum": maximum,
+    }
+
+
 def test_run_and_chunk_creation_is_idempotent_ordered_and_total_aware() -> None:
     database, repository = _repo()
     try:
@@ -108,7 +156,7 @@ def test_run_and_chunk_creation_is_idempotent_ordered_and_total_aware() -> None:
         assert [chunk.sequence for chunk in chunks if chunk is not None] == [1, 2, 3]
         first_checkpoint = json.loads(chunks[0].job.checkpoint)
         assert chunks[0].cursor == 0
-        assert first_checkpoint["version"] == 4
+        assert first_checkpoint["version"] == 5
         assert first_checkpoint["cursor"] == 0
         assert first_checkpoint["cursor_state"] == "ready"
         assert first_checkpoint["legacy_cursor"] is False
@@ -122,6 +170,134 @@ def test_run_and_chunk_creation_is_idempotent_ordered_and_total_aware() -> None:
         repository.create_lichess_run("Alice", run_id=other_id)
         assert repository.get_lichess_run(other_id).run_id == other_id
         assert repository.get_lichess_run(run_id).total_games == 12
+    finally:
+        database.close()
+
+
+def test_v5_staging_checkpoint_and_run_observation_commit_atomically(
+    tmp_path: Path,
+) -> None:
+    database, repository = _repo()
+    writer = None
+    try:
+        run_id = str(uuid.uuid4())
+        repository.create_lichess_run(
+            "Alice",
+            export_identity=_export_identity(),
+            chunk_target_size=5,
+            run_id=run_id,
+        )
+        chunk = repository.create_lichess_chunk(run_id)
+        assert chunk is not None
+        claim = repository.claim_lichess_chunk(chunk.job.id)
+        assert claim is not None
+        writer = staging.LichessChunkWriter(tmp_path, run_id, chunk.sequence)
+
+        empty_checkpoint = writer.flush_checkpoint()
+        claim.record_progress(
+            staging_checkpoint=empty_checkpoint,
+            observed_source_records=0,
+        )
+        writer.write_record(
+            {"id": "game-one", "createdAt": 1_800_000_000_001, "pgn": _pgn()}
+        )
+        durable_checkpoint = writer.flush_checkpoint()
+        claim.record_progress(
+            discovered=1,
+            ndjson_received=1,
+            staged=1,
+            staging_checkpoint=durable_checkpoint,
+            observed_source_records=1,
+        )
+
+        saved = repository.get_lichess_chunk(chunk.job.id)
+        run = repository.get_lichess_run(run_id)
+        assert saved is not None and run is not None
+        assert saved.staging_checkpoint == json.loads(
+            durable_checkpoint.to_payload().decode("utf-8")
+        )
+        assert saved.progress["ndjson_received"] == saved.progress["staged"] == 1
+        assert run.observed_source_records == 1
+        assert run.total_games is None
+
+        writer.write_record(
+            {"id": "game-two", "createdAt": 1_800_000_000_002, "pgn": _pgn("Alice")}
+        )
+        uncommitted_checkpoint = writer.flush_checkpoint()
+        with database.transaction() as connection:
+            connection.execute(
+                f"""
+                CREATE TRIGGER reject_run_staging_checkpoint
+                BEFORE UPDATE OF checkpoint ON import_jobs
+                WHEN OLD.id = {run.job.id}
+                BEGIN
+                    SELECT RAISE(ABORT, 'forced run checkpoint failure');
+                END
+                """
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="forced run checkpoint failure"):
+            claim.record_progress(
+                discovered=1,
+                ndjson_received=1,
+                staged=1,
+                staging_checkpoint=uncommitted_checkpoint,
+                observed_source_records=2,
+            )
+
+        after = repository.get_lichess_chunk(chunk.job.id)
+        unchanged_run = repository.get_lichess_run(run_id)
+        assert after is not None and unchanged_run is not None
+        assert after.staging_checkpoint == saved.staging_checkpoint
+        assert after.progress["ndjson_received"] == after.progress["staged"] == 1
+        assert unchanged_run.observed_source_records == 1
+        assert after.cursor == 0
+    finally:
+        if writer is not None:
+            writer.abort()
+        database.close()
+
+
+def test_v4_legacy_migration_preserves_progress_and_blocks_staging_resume() -> None:
+    database, repository = _repo()
+    try:
+        run_id = str(uuid.uuid4())
+        run = repository.create_lichess_run(
+            "Alice", export_identity=_export_identity(), run_id=run_id
+        )
+        chunk = repository.create_lichess_chunk(run_id)
+        assert chunk is not None
+        claim = repository.claim_lichess_chunk(chunk.job.id)
+        assert claim is not None
+        claim.record_progress(ndjson_received=2, staged=2)
+        claim.transition("paused")
+
+        legacy_run = _as_legacy_run_checkpoint(
+            json.loads(run.job.checkpoint), 4
+        )
+        legacy_chunk = _as_legacy_chunk_checkpoint(
+            json.loads(repository.get_lichess_chunk(chunk.job.id).job.checkpoint), 4
+        )
+        with database.transaction() as connection:
+            connection.execute(
+                "UPDATE import_jobs SET checkpoint = ? WHERE id = ?",
+                (json.dumps(legacy_run), run.job.id),
+            )
+            connection.execute(
+                "UPDATE import_jobs SET checkpoint = ? WHERE id = ?",
+                (json.dumps(legacy_chunk), chunk.job.id),
+            )
+
+        migrated_run = repository.get_lichess_run(run_id)
+        migrated_chunk = repository.get_lichess_chunk(chunk.job.id)
+        assert migrated_run is not None and migrated_chunk is not None
+        assert migrated_run.legacy_unreconciled is True
+        assert migrated_run.export_identity is None
+        assert migrated_run.observed_source_records is None
+        assert migrated_chunk.staging_reconciliation == "legacy_unreconciled"
+        assert migrated_chunk.staging_checkpoint is None
+        assert migrated_chunk.progress["ndjson_received"] == 2
+        with pytest.raises(ValueError, match="Legacy Lichess runs"):
+            repository.begin_lichess_stream(run_id)
     finally:
         database.close()
 
@@ -607,12 +783,12 @@ def test_v2_run_and_chunk_checkpoints_migrate_on_read() -> None:
         run = repository.create_lichess_run("Alice", run_id=run_id)
         chunk = repository.create_lichess_chunk(run_id)
         assert chunk is not None
-        run_checkpoint = json.loads(run.job.checkpoint)
-        run_checkpoint["version"] = 2
-        chunk_checkpoint = json.loads(chunk.job.checkpoint)
-        chunk_checkpoint["version"] = 2
-        for key in ("cursor", "cursor_state", "legacy_cursor", "last_outcome"):
-            chunk_checkpoint.pop(key)
+        run_checkpoint = _as_legacy_run_checkpoint(
+            json.loads(run.job.checkpoint), 2
+        )
+        chunk_checkpoint = _as_legacy_chunk_checkpoint(
+            json.loads(chunk.job.checkpoint), 2
+        )
         with database.transaction() as connection:
             connection.execute(
                 "UPDATE import_jobs SET checkpoint = ? WHERE id = ?",
@@ -629,7 +805,7 @@ def test_v2_run_and_chunk_checkpoints_migrate_on_read() -> None:
         migrated_checkpoint = json.loads(migrated_chunk.job.checkpoint)
         assert migrated_chunk.cursor == 0
         assert migrated_chunk.legacy_cursor is False
-        assert migrated_checkpoint["version"] == 4
+        assert migrated_checkpoint["version"] == 5
         assert migrated_checkpoint["cursor"] == 0
         assert migrated_checkpoint["cursor_state"] == "ready"
         assert migrated_checkpoint["legacy_cursor"] is False
@@ -648,7 +824,7 @@ def test_v2_run_and_chunk_checkpoints_migrate_on_read() -> None:
         assert recorded.cursor == 1
         assert recorded.processable is True
         claim.release()
-        assert json.loads(repository.get_lichess_run(run_id).job.checkpoint)["version"] == 4
+        assert json.loads(repository.get_lichess_run(run_id).job.checkpoint)["version"] == 5
     finally:
         database.close()
 
@@ -660,8 +836,7 @@ def test_v2_positive_progress_migrates_readably_without_inventing_cursor() -> No
         repository.create_lichess_run("Alice", run_id=run_id)
         chunk = repository.create_lichess_chunk(run_id)
         assert chunk is not None
-        checkpoint = json.loads(chunk.job.checkpoint)
-        checkpoint["version"] = 2
+        checkpoint = _as_legacy_chunk_checkpoint(json.loads(chunk.job.checkpoint), 2)
         original_progress = dict(checkpoint["progress"])
         original_metadata = {
             key: value
@@ -669,8 +844,6 @@ def test_v2_positive_progress_migrates_readably_without_inventing_cursor() -> No
             if key
             not in {"version", "cursor", "cursor_state", "legacy_cursor", "last_outcome"}
         }
-        for key in ("cursor", "cursor_state", "legacy_cursor", "last_outcome"):
-            checkpoint.pop(key)
         with database.transaction() as connection:
             connection.execute(
                 """
@@ -683,7 +856,7 @@ def test_v2_positive_progress_migrates_readably_without_inventing_cursor() -> No
         migrated = repository.get_lichess_chunk(chunk.job.id)
         assert migrated is not None
         migrated_checkpoint = json.loads(migrated.job.checkpoint)
-        assert migrated_checkpoint["version"] == 4
+        assert migrated_checkpoint["version"] == 5
         assert migrated_checkpoint["cursor"] is None
         assert migrated_checkpoint["cursor_state"] == "unreconciled_v2"
         assert migrated_checkpoint["last_outcome"] is None
@@ -692,7 +865,15 @@ def test_v2_positive_progress_migrates_readably_without_inventing_cursor() -> No
             key: value
             for key, value in migrated_checkpoint.items()
             if key
-            not in {"version", "cursor", "cursor_state", "legacy_cursor", "last_outcome"}
+            not in {
+                "version",
+                "cursor",
+                "cursor_state",
+                "legacy_cursor",
+                "last_outcome",
+                "staging_checkpoint",
+                "staging_reconciliation",
+            }
         }
         assert migrated_metadata == original_metadata
         assert migrated.cursor is None
@@ -748,9 +929,7 @@ def test_unreconciled_v2_outcome_attempts_leave_all_import_state_unchanged(
                     (chunk.job.id,),
                 ).fetchone()["checkpoint"]
             )
-            checkpoint["version"] = 2
-            for key in ("cursor", "cursor_state", "legacy_cursor", "last_outcome"):
-                checkpoint.pop(key)
+            checkpoint = _as_legacy_chunk_checkpoint(checkpoint, 2)
             connection.execute(
                 "UPDATE import_jobs SET processed_games = 1, checkpoint = ? WHERE id = ?",
                 (json.dumps(checkpoint), chunk.job.id),
@@ -815,9 +994,7 @@ def test_completed_v2_chunk_is_readable_without_checkpoint_mutation() -> None:
                     (chunk.job.id,),
                 ).fetchone()["checkpoint"]
             )
-            checkpoint["version"] = 2
-            for key in ("cursor", "cursor_state", "legacy_cursor", "last_outcome"):
-                checkpoint.pop(key)
+            checkpoint = _as_legacy_chunk_checkpoint(checkpoint, 2)
             connection.execute(
                 "UPDATE import_jobs SET checkpoint = ? WHERE id = ?",
                 (json.dumps(checkpoint), chunk.job.id),
@@ -850,14 +1027,13 @@ def test_v2_list_migration_commits_rows_independently_and_skips_v3_updates() -> 
         first = repository.create_lichess_chunk(run_id)
         second = repository.create_lichess_chunk(run_id)
         assert first is not None and second is not None
-        first_checkpoint = json.loads(first.job.checkpoint)
-        first_checkpoint["version"] = 2
-        second_checkpoint = json.loads(second.job.checkpoint)
-        second_checkpoint["version"] = 2
+        first_checkpoint = _as_legacy_chunk_checkpoint(
+            json.loads(first.job.checkpoint), 2
+        )
+        second_checkpoint = _as_legacy_chunk_checkpoint(
+            json.loads(second.job.checkpoint), 2
+        )
         second_checkpoint["progress"]["parsed"] = 1
-        for checkpoint in (first_checkpoint, second_checkpoint):
-            for key in ("cursor", "cursor_state", "legacy_cursor", "last_outcome"):
-                checkpoint.pop(key)
         with database.transaction() as connection:
             connection.execute(
                 "UPDATE import_jobs SET checkpoint = ? WHERE id = ?",
@@ -877,7 +1053,7 @@ def test_v2_list_migration_commits_rows_independently_and_skips_v3_updates() -> 
         second_row = database.connection.execute(
             "SELECT checkpoint FROM import_jobs WHERE id = ?", (second.job.id,)
         ).fetchone()
-        assert json.loads(first_row["checkpoint"])["version"] == 4
+        assert json.loads(first_row["checkpoint"])["version"] == 5
         assert json.loads(second_row["checkpoint"])["version"] == 2
         assert database.connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
@@ -920,10 +1096,9 @@ def test_v2_positive_progress_does_not_infer_retry_cursor() -> None:
 
         saved = repository.get_lichess_chunk(chunk.job.id)
         assert saved is not None
-        checkpoint = json.loads(saved.job.checkpoint)
-        checkpoint["version"] = 2
-        for key in ("cursor", "cursor_state", "legacy_cursor", "last_outcome"):
-            checkpoint.pop(key)
+        checkpoint = _as_legacy_chunk_checkpoint(
+            json.loads(saved.job.checkpoint), 2
+        )
         with database.transaction() as connection:
             connection.execute(
                 "UPDATE import_jobs SET checkpoint = ? WHERE id = ?",
@@ -955,7 +1130,9 @@ def test_v4_checkpoint_rejects_unknown_fields() -> None:
         repository.create_lichess_run("Alice", run_id=run_id)
         chunk = repository.create_lichess_chunk(run_id)
         assert chunk is not None
-        checkpoint = json.loads(chunk.job.checkpoint)
+        checkpoint = _as_legacy_chunk_checkpoint(
+            json.loads(chunk.job.checkpoint), 4
+        )
         checkpoint["unrecognized"] = True
         with database.transaction() as connection:
             connection.execute(
@@ -964,6 +1141,27 @@ def test_v4_checkpoint_rejects_unknown_fields() -> None:
             )
 
         with pytest.raises(LichessImportCheckpointError, match="V4.*shape"):
+            repository.get_lichess_chunk(chunk.job.id)
+    finally:
+        database.close()
+
+
+def test_v5_checkpoint_rejects_unknown_fields() -> None:
+    database, repository = _repo()
+    try:
+        run_id = str(uuid.uuid4())
+        repository.create_lichess_run("Alice", run_id=run_id)
+        chunk = repository.create_lichess_chunk(run_id)
+        assert chunk is not None
+        checkpoint = json.loads(chunk.job.checkpoint)
+        checkpoint["unrecognized"] = True
+        with database.transaction() as connection:
+            connection.execute(
+                "UPDATE import_jobs SET checkpoint = ? WHERE id = ?",
+                (json.dumps(checkpoint), chunk.job.id),
+            )
+
+        with pytest.raises(LichessImportCheckpointError, match="V5.*shape"):
             repository.get_lichess_chunk(chunk.job.id)
     finally:
         database.close()
@@ -999,7 +1197,7 @@ def test_v3_outcome_without_operation_identity_migrates_to_legacy_cursor() -> No
                     (chunk.job.id,),
                 ).fetchone()["checkpoint"]
             )
-            checkpoint["version"] = 3
+            checkpoint = _as_legacy_chunk_checkpoint(checkpoint, 3)
             checkpoint["last_outcome"].pop("operation_identity")
             connection.execute(
                 "UPDATE import_jobs SET checkpoint = ? WHERE id = ?",
@@ -1009,7 +1207,7 @@ def test_v3_outcome_without_operation_identity_migrates_to_legacy_cursor() -> No
         migrated = repository.get_lichess_chunk(chunk.job.id)
         assert migrated is not None
         migrated_checkpoint = json.loads(migrated.job.checkpoint)
-        assert migrated_checkpoint["version"] == 4
+        assert migrated_checkpoint["version"] == 5
         assert migrated.cursor == 1
         assert migrated.cursor_state == "ready"
         assert migrated.processable is True
@@ -1053,8 +1251,9 @@ def test_malformed_v3_checkpoint_is_rejected_before_migration_write() -> None:
         repository.create_lichess_run("Alice", run_id=run_id)
         chunk = repository.create_lichess_chunk(run_id)
         assert chunk is not None
-        checkpoint = json.loads(chunk.job.checkpoint)
-        checkpoint["version"] = 3
+        checkpoint = _as_legacy_chunk_checkpoint(
+            json.loads(chunk.job.checkpoint), 3
+        )
         checkpoint["cursor"] = 1
         malformed_v3 = json.dumps(checkpoint, separators=(",", ":"), sort_keys=True)
         with database.transaction() as connection:
@@ -1082,8 +1281,9 @@ def test_v3_checkpoint_migration_failure_preserves_original_content() -> None:
         repository.create_lichess_run("Alice", run_id=run_id)
         chunk = repository.create_lichess_chunk(run_id)
         assert chunk is not None
-        checkpoint = json.loads(chunk.job.checkpoint)
-        checkpoint["version"] = 3
+        checkpoint = _as_legacy_chunk_checkpoint(
+            json.loads(chunk.job.checkpoint), 3
+        )
         original_v3 = json.dumps(checkpoint, indent=2, sort_keys=True)
         with database.transaction() as connection:
             connection.execute(

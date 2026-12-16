@@ -1789,6 +1789,64 @@ def verify_partial_checkpoint(
     return checkpoint
 
 
+def iter_partial_staging_records(
+    layout: StagingLayout,
+    checkpoint: DurableCheckpoint,
+) -> Iterator[LichessStagingRecord]:
+    layout = _checked_layout(layout)
+    checkpoint = verify_partial_checkpoint(layout, checkpoint)
+    _regular_nonlink_file(layout.partial_path, "partial staging payload")
+    digest = hashlib.sha256()
+    record_count = 0
+    byte_offset = 0
+    try:
+        with layout.partial_path.open("rb", buffering=0) as stream:
+            while record_count < checkpoint.record_count:
+                remaining = checkpoint.byte_offset - byte_offset
+                if remaining <= 0:
+                    raise StagingVerificationError(
+                        "durable checkpoint record count exceeds its byte offset"
+                    )
+                line = stream.readline(min(MAX_RECORD_BYTES + 1, remaining))
+                if not line:
+                    raise StagingVerificationError(
+                        "durable checkpoint prefix is truncated"
+                    )
+                if len(line) > remaining or not line.endswith(b"\n"):
+                    raise StagingVerificationError(
+                        "durable checkpoint offset is not a record boundary"
+                    )
+                payload_line = line[:-1]
+                if len(payload_line) > MAX_RECORD_BYTES:
+                    raise StagingVerificationError(
+                        "durable checkpoint prefix record exceeds the 16 MiB limit"
+                    )
+                record = parse_staging_record_line(
+                    payload_line, line_number=record_count + 1
+                )
+                digest.update(line)
+                record_count += 1
+                byte_offset += len(line)
+                yield record
+
+            if (
+                record_count != checkpoint.record_count
+                or byte_offset != checkpoint.byte_offset
+                or digest.hexdigest() != checkpoint.prefix_sha256
+            ):
+                raise StagingVerificationError(
+                    "partial staging payload changed while reading checkpointed records"
+                )
+    except StagingVerificationError:
+        raise
+    except (OSError, StagingRecordError) as exc:
+        if isinstance(exc, StagingRecordError):
+            raise StagingVerificationError(str(exc)) from exc
+        raise StagingVerificationError(
+            f"cannot sequentially read partial staging payload: {layout.partial_path}"
+        ) from exc
+
+
 def _seal_payload(metadata: ChunkFinalizationMetadata) -> bytes:
     return _canonical_json(
         {
