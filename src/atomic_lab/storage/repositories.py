@@ -442,6 +442,23 @@ class LichessChunkRecord:
         return self.cursor_state == "ready"
 
 
+@dataclass(frozen=True)
+class LichessRunSummary:
+    run: LichessRunRecord
+    chunks: tuple[LichessChunkRecord, ...]
+    status: str
+    retryable: bool
+    errors: tuple[str, ...]
+    received_games: int
+    staged_games: int
+    processed_games: int
+    imported_games: int
+    duplicate_games: int
+    filtered_games: int
+    rejected_games: int
+    failed_games: int
+
+
 class _ChunkClaimLock:
     """A per-chunk kernel mutex held for the lifetime of an active claim."""
 
@@ -1307,7 +1324,7 @@ class ImportRepository:
         if (
             job.source_kind != LICHESS_RUN_SOURCE_KIND
             or job.source_name != ImportRepository._run_source_name(run_id)
-            or job.status not in {"queued", "running", "completed"}
+            or job.status not in {"queued", "running", "paused", "completed"}
         ):
             raise LichessImportCheckpointError(
                 f"Import job {job.id} does not match its Lichess run checkpoint"
@@ -2309,6 +2326,214 @@ class ImportRepository:
             if (job := self._job_from_row(row)) is not None
         ]
         return [self._run_record(job) for job in jobs]
+
+    @staticmethod
+    def _lichess_run_summary(
+        run: LichessRunRecord,
+        chunks: list[LichessChunkRecord],
+    ) -> LichessRunSummary:
+        if run.job.status == "completed":
+            status = "completed"
+        elif run.stream_termination == "failed" or any(
+            chunk.status == "failed" for chunk in chunks
+        ):
+            status = "failed"
+        elif run.stream_termination == "interrupted" or any(
+            chunk.status == "interrupted" for chunk in chunks
+        ):
+            status = "interrupted"
+        elif any(
+            chunk.status in {"downloading", "staged", "importing"}
+            for chunk in chunks
+        ):
+            now = time.time()
+            status = (
+                "running"
+                if any(
+                    chunk.lease_expires_at is not None
+                    and chunk.lease_expires_at > now
+                    for chunk in chunks
+                    if chunk.status in {"downloading", "staged", "importing"}
+                )
+                else "interrupted"
+            )
+        elif run.job.status == "paused" or any(
+            chunk.status == "paused" for chunk in chunks
+        ):
+            status = "paused"
+        elif run.stream_termination == "cancelled":
+            status = "cancelled"
+        elif (
+            run.stream_termination == "user_maximum_reached"
+            and all(chunk.status == "completed" for chunk in chunks)
+        ):
+            status = "user_maximum_reached"
+        elif run.stream_complete:
+            status = "interrupted"
+        elif not chunks:
+            status = "queued"
+        else:
+            status = "interrupted"
+
+        errors: list[str] = []
+        if run.job.error:
+            errors.append(run.job.error)
+        for chunk in chunks:
+            if chunk.job.error and chunk.job.error not in errors:
+                errors.append(chunk.job.error)
+        retryable = (
+            not run.legacy_unreconciled
+            and all(chunk.processable for chunk in chunks)
+            and (
+                status in {"paused", "interrupted", "cancelled"}
+                or status == "queued"
+                or (
+                    status == "failed"
+                    and (
+                        not chunks
+                        or any(
+                            chunk.status in {"paused", "interrupted"}
+                            for chunk in chunks
+                        )
+                    )
+                )
+            )
+        )
+        return LichessRunSummary(
+            run=run,
+            chunks=tuple(chunks),
+            status=status,
+            retryable=retryable,
+            errors=tuple(errors),
+            received_games=sum(
+                chunk.progress["ndjson_received"] for chunk in chunks
+            ),
+            staged_games=sum(chunk.progress["staged"] for chunk in chunks),
+            processed_games=sum(chunk.job.processed_games for chunk in chunks),
+            imported_games=sum(chunk.job.imported_games for chunk in chunks),
+            duplicate_games=sum(
+                chunk.progress["duplicate_skipped"] for chunk in chunks
+            ),
+            filtered_games=sum(
+                chunk.progress["valid_filtered"] for chunk in chunks
+            ),
+            rejected_games=sum(
+                chunk.progress["invalid_rejected"] for chunk in chunks
+            ),
+            failed_games=sum(chunk.progress["failed"] for chunk in chunks),
+        )
+
+    def list_lichess_runs(
+        self, *, limit: int = 100, offset: int = 0
+    ) -> list[LichessRunSummary]:
+        if type(limit) is not int or limit < 1:
+            raise ValueError("limit must be a positive integer")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        with self.database.shared_read() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM import_jobs
+                WHERE source_kind = ?
+                ORDER BY id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (LICHESS_RUN_SOURCE_KIND, limit, offset),
+            ).fetchall()
+        runs = [
+            self._run_record(
+                self._upgrade_checkpoint_if_needed(job, "lichess_run")
+            )
+            for row in rows
+            if (job := self._job_from_row(row)) is not None
+        ]
+        return [
+            self._lichess_run_summary(
+                run,
+                self.list_lichess_chunks(run.run_id),
+            )
+            for run in runs
+        ]
+
+    def pause_lichess_run(self, run_id: str) -> LichessRunRecord:
+        """Persist a resumable pause after its worker has stopped at a safe boundary.
+
+        The importer mutex prevents a new worker from racing the pause write.
+        Callers must first signal cooperative cancellation and wait for the
+        worker to release its claims and ownership on the worker thread.
+        """
+        from atomic_lab.importing.lichess_importer_ownership import (
+            lichess_importer_lock,
+        )
+
+        normalized_run_id = self._validate_run_id(run_id)
+        with lichess_importer_lock(self.database).hold(0):
+            with self.database.transaction(timeout=None) as connection:
+                self._begin_immediate(connection)
+                row = connection.execute(
+                    """
+                    SELECT * FROM import_jobs
+                    WHERE source_kind = ? AND source_name = ?
+                    """,
+                    (
+                        LICHESS_RUN_SOURCE_KIND,
+                        self._run_source_name(normalized_run_id),
+                    ),
+                ).fetchone()
+                job = self._job_from_row(row)
+                if job is None:
+                    raise KeyError(f"Lichess import run not found: {normalized_run_id}")
+                job = self._upgrade_checkpoint(connection, job, "lichess_run")
+                run = self._run_record(job)
+                if run.legacy_unreconciled:
+                    raise ValueError(
+                        "Legacy Lichess runs without frozen identity cannot be paused safely"
+                    )
+                if job.status == "completed":
+                    raise ValueError("Completed Lichess import runs cannot be paused")
+
+                chunk_rows = connection.execute(
+                    """
+                    SELECT * FROM import_jobs
+                    WHERE source_kind = ? AND source_name LIKE ?
+                    """,
+                    (
+                        LICHESS_CHUNK_SOURCE_KIND,
+                        f"{self._run_source_name(normalized_run_id)}:chunk:%",
+                    ),
+                ).fetchall()
+                for chunk_row in chunk_rows:
+                    chunk_job = self._job_from_row(chunk_row)
+                    if chunk_job is None:
+                        continue
+                    chunk_job = self._upgrade_checkpoint(
+                        connection, chunk_job, "lichess_chunk"
+                    )
+                    chunk = self._chunk_record(chunk_job)
+                    if chunk.lease_owner is not None:
+                        raise RuntimeError(
+                            "Cannot persist a Lichess pause while a chunk claim remains active"
+                        )
+
+                if job.status == "paused":
+                    return run
+                updated = connection.execute(
+                    """
+                    UPDATE import_jobs SET status = 'paused',
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND status = ? AND checkpoint = ?
+                    """,
+                    (job.id, job.status, job.checkpoint),
+                )
+                if updated.rowcount != 1:
+                    raise RuntimeError("Lichess run changed while persisting its pause")
+                persisted = self._job_from_row(
+                    connection.execute(
+                        "SELECT * FROM import_jobs WHERE id = ?", (job.id,)
+                    ).fetchone()
+                )
+                assert persisted is not None
+                return self._run_record(persisted)
 
     def finish_lichess_run(
         self, run_id: str, *, total_games: int | None = None

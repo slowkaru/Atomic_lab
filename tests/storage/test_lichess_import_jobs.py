@@ -905,6 +905,77 @@ def test_v2_positive_progress_migrates_readably_without_inventing_cursor() -> No
         database.close()
 
 
+def test_pause_persists_distinct_run_state_after_claim_release() -> None:
+    database, repository = _repo()
+    try:
+        run_id = str(uuid.uuid4())
+        run = repository.create_lichess_run(
+            "Alice", export_identity=_export_identity(), run_id=run_id
+        )
+        chunk = repository.create_lichess_chunk(run_id)
+        assert chunk is not None
+        claim = repository.claim_lichess_chunk(chunk.job.id)
+        assert claim is not None
+
+        with pytest.raises(RuntimeError, match="claim remains active"):
+            repository.pause_lichess_run(run_id)
+
+        claim.transition("paused")
+        repository.record_lichess_stream_termination(run_id, "cancelled")
+        paused = repository.pause_lichess_run(run_id)
+        assert paused.job.status == "paused"
+        assert paused.run_id == run_id
+        assert paused.stream_termination == "cancelled"
+        assert paused.stream_complete is False
+        assert repository.get_lichess_run(run_id).job.status == "paused"
+        summary = repository.list_lichess_runs(limit=10)[0]
+        assert summary.status == "paused"
+        assert summary.retryable is True
+        assert summary.run.job.status == "paused"
+    finally:
+        database.close()
+
+
+def test_list_lichess_runs_includes_completed_runs_and_paginates() -> None:
+    database, repository = _repo()
+    try:
+        completed_id = str(uuid.uuid4())
+        completed = repository.create_lichess_run(
+            "Alice", export_identity=_export_identity(), run_id=completed_id
+        )
+        with database.transaction() as connection:
+            connection.execute(
+                "UPDATE import_jobs SET status = 'completed' WHERE id = ?",
+                (completed.job.id,),
+            )
+
+        paused_id = str(uuid.uuid4())
+        repository.create_lichess_run(
+            "Bob",
+            export_identity=_export_identity("Bob"),
+            run_id=paused_id,
+        )
+        repository.pause_lichess_run(paused_id)
+
+        first_page = repository.list_lichess_runs(limit=1)
+        second_page = repository.list_lichess_runs(limit=1, offset=1)
+        assert len(first_page) == len(second_page) == 1
+        assert first_page[0].run.run_id == paused_id
+        assert first_page[0].status == "paused"
+        assert first_page[0].run.account == "Bob"
+        assert first_page[0].run.job.created_at
+        assert second_page[0].run.run_id == completed_id
+        assert second_page[0].status == "completed"
+        assert second_page[0].run.account == "Alice"
+
+        with pytest.raises(ValueError, match="positive integer"):
+            repository.list_lichess_runs(limit=0)
+        with pytest.raises(ValueError, match="non-negative"):
+            repository.list_lichess_runs(offset=-1)
+    finally:
+        database.close()
+
+
 @pytest.mark.parametrize(
     ("outcome", "sequence"),
     [
