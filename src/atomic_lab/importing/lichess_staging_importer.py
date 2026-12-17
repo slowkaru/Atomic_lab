@@ -17,6 +17,9 @@ from atomic_lab.importing.lichess import (
     LichessGameRecord,
     LichessPartialStreamError,
 )
+from atomic_lab.importing.lichess_importer_ownership import (
+    lichess_importer_lock,
+)
 from atomic_lab.importing.lichess_staging import (
     ChunkFinalizationMetadata,
     DEFAULT_MAX_CHUNK_BYTES,
@@ -661,7 +664,7 @@ def _failure_cleanup(
         claim.transition(status, error=error)
 
 
-def stage_lichess_run(
+def _stage_lichess_run_locked(
     repository: ImportRepository,
     client: LichessClient,
     staging_root: str | os.PathLike[str],
@@ -1120,6 +1123,43 @@ def stage_lichess_run(
             close = getattr(source_iterator, "close", None)
             if callable(close):
                 close()
+
+
+def stage_lichess_run(
+    repository: ImportRepository,
+    client: LichessClient,
+    staging_root: str | os.PathLike[str],
+    account: str,
+    *,
+    run_id: str | None = None,
+    since: datetime | int | None | object = _UNSET,
+    until: datetime | int | None | object = _UNSET,
+    max_games: int | None | object = _UNSET,
+    chunk_target_size: int | object = _UNSET,
+    checkpoint_batch_size: int = DEFAULT_CHECKPOINT_BATCH_SIZE,
+    cancel_event: Event | None = None,
+    importer_lock_timeout: float = 0.0,
+) -> LichessStagingImportResult:
+    """Stage under importer ownership and return claims to this owner thread.
+
+    Callers that stop after staging must release returned claims on this thread;
+    :func:`stage_and_import_lichess_run` keeps ownership through both phases.
+    """
+    lock = lichess_importer_lock(repository.database)
+    with lock.hold(importer_lock_timeout):
+        return _stage_lichess_run_locked(
+            repository,
+            client,
+            staging_root,
+            account,
+            run_id=run_id,
+            since=since,
+            until=until,
+            max_games=max_games,
+            chunk_target_size=chunk_target_size,
+            checkpoint_batch_size=checkpoint_batch_size,
+            cancel_event=cancel_event,
+        )
 
 
 __all__ = [
