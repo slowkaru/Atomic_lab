@@ -542,7 +542,7 @@ def _finalize_closed_chunks(
     claims_by_sequence: dict[int, LichessChunkClaim],
 ) -> None:
     for chunk in repository.list_lichess_chunks(run_id):
-        if not chunk.input_closed:
+        if not chunk.input_closed or chunk.status == "completed":
             continue
         claim = claims_by_sequence.get(chunk.sequence)
         if claim is None:
@@ -556,7 +556,7 @@ def _finalize_closed_chunks(
             chunk,
             staging_root,
         )
-        if finalized.status != "staged":
+        if finalized.status not in {"staged", "importing"}:
             claim.transition("staged")
 
 
@@ -582,8 +582,6 @@ def _claim_and_verify_existing_chunks(
                     f"Legacy chunk {chunk.sequence} has no provable durable staging checkpoint; "
                     "start a new import run"
                 )
-            claim = _claim_chunk(repository, chunk)
-            claims[chunk.sequence] = claim
             checkpoint_payload = chunk.staging_checkpoint
             if checkpoint_payload is None:
                 if (
@@ -593,6 +591,12 @@ def _claim_and_verify_existing_chunks(
                     raise LichessStagingImportError(
                         f"Chunk {chunk.sequence} has progress without a durable checkpoint"
                     )
+                if chunk.status == "completed":
+                    raise LichessStagingImportError(
+                        f"Completed chunk {chunk.sequence} has no durable checkpoint"
+                    )
+                claim = _claim_chunk(repository, chunk)
+                claims[chunk.sequence] = claim
                 layout = staging_layout(staging_root, run_id, chunk.sequence)
                 if layout.partial_path.exists() or layout.partial_path.is_symlink():
                     raise StagingError(
@@ -609,6 +613,31 @@ def _claim_and_verify_existing_chunks(
                     f"Chunk {chunk.sequence} checkpoint does not match persisted progress"
                 )
             layout = staging_layout(staging_root, run_id, chunk.sequence)
+            if chunk.status == "completed":
+                if (
+                    not chunk.input_closed
+                    or chunk.input_games is None
+                    or chunk.input_games != checkpoint.record_count
+                    or chunk.finalization is None
+                    or chunk.finalization["state"] != "verified"
+                ):
+                    raise LichessStagingImportError(
+                        f"Completed chunk {chunk.sequence} lacks verified closed staging metadata"
+                    )
+                verified_state = _verify_published_finalization(
+                    chunk,
+                    checkpoint,
+                    chunk.finalization,
+                    staging_root,
+                )
+                if verified_state != chunk.finalization:
+                    raise LichessStagingImportError(
+                        f"Completed chunk {chunk.sequence} finalization changed during verification"
+                    )
+                durable_record_count += checkpoint.record_count
+                continue
+            claim = _claim_chunk(repository, chunk)
+            claims[chunk.sequence] = claim
             if (
                 chunk.finalization is not None
                 or _has_artifact(layout.seal_path)

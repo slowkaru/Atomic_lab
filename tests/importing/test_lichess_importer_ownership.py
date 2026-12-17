@@ -323,6 +323,265 @@ def test_stage_and_import_retain_claims_and_complete_under_one_owner(
         database.close()
 
 
+def test_stage_and_import_zero_record_run_completes_without_chunks(
+    tmp_path: Path,
+) -> None:
+    database = Database(":memory:")
+    database.migrate()
+    repository = ImportRepository(database)
+    try:
+        result = stage_and_import_lichess_run(
+            repository,
+            _FakeClient(lambda _event: iter(())),
+            tmp_path,
+            "Alice",
+            run_id=str(uuid.uuid4()),
+        )
+
+        assert result.staging.termination_reason == "stream_exhausted"
+        assert result.staging.stream_complete is True
+        assert result.staging.chunks == ()
+        assert result.importing.chunks == ()
+        assert result.importing.completed_run is True
+        assert result.importing.run.total_games == 0
+    finally:
+        database.close()
+
+
+def test_stage_and_import_user_cap_keeps_exact_multiple_incomplete(
+    tmp_path: Path,
+) -> None:
+    database = Database(":memory:")
+    database.migrate()
+    repository = ImportRepository(database)
+    run_id = str(uuid.uuid4())
+    try:
+        result = stage_and_import_lichess_run(
+            repository,
+            _FakeClient(lambda _event: iter([_game("first"), _game("second")])),
+            tmp_path,
+            "Alice",
+            run_id=run_id,
+            max_games=2,
+            chunk_target_size=1,
+            checkpoint_batch_size=1,
+        )
+
+        assert result.staging.termination_reason == "user_maximum_reached"
+        assert result.staging.stream_complete is False
+        assert result.staging.observed_source_records == 2
+        assert result.staging.run.total_games is None
+        assert [chunk.sequence for chunk in result.staging.chunks] == [1, 2]
+        assert [chunk.sequence for chunk in result.importing.chunks] == [1, 2]
+        assert [chunk.status for chunk in result.importing.chunks] == [
+            "completed",
+            "completed",
+        ]
+        assert result.importing.completed_run is False
+        persisted = repository.get_lichess_run(run_id)
+        assert persisted is not None
+        assert persisted.stream_termination == "user_maximum_reached"
+        assert persisted.stream_complete is False
+        assert persisted.total_games is None
+    finally:
+        database.close()
+
+
+def test_stage_and_import_accounts_all_outcomes_across_final_partial_chunk(
+    tmp_path: Path,
+) -> None:
+    database = Database(":memory:")
+    database.migrate()
+    repository = ImportRepository(database)
+    accepted = _game("accepted")
+    records = [
+        accepted,
+        LichessGameRecord("duplicate", 2, accepted.pgn),
+        LichessGameRecord(
+            "filtered",
+            3,
+            accepted.pgn.replace('[Variant "Atomic"]', '[Variant "Standard"]'),
+        ),
+        LichessGameRecord(
+            "invalid",
+            4,
+            accepted.pgn.replace("1. e4 *", "1. e5 *"),
+        ),
+    ]
+    try:
+        result = stage_and_import_lichess_run(
+            repository,
+            _FakeClient(lambda _event: iter(records)),
+            tmp_path,
+            "Alice",
+            run_id=str(uuid.uuid4()),
+            chunk_target_size=3,
+            checkpoint_batch_size=1,
+        )
+
+        assert result.staging.termination_reason == "stream_exhausted"
+        assert result.staging.stream_complete is True
+        assert result.staging.run.total_games == 4
+        assert [chunk.progress["staged"] for chunk in result.staging.chunks] == [
+            3,
+            1,
+        ]
+        assert result.importing.completed_run is True
+        assert [chunk.status for chunk in result.importing.chunks] == [
+            "completed",
+            "completed",
+        ]
+        first, final_partial = result.importing.chunks
+        assert first.job.processed_games == 3
+        assert first.job.imported_games == 1
+        assert first.job.skipped_games == 2
+        assert first.progress["db_committed"] == 1
+        assert first.progress["duplicate_skipped"] == 1
+        assert first.progress["valid_filtered"] == 1
+        assert final_partial.job.processed_games == 1
+        assert final_partial.progress["invalid_rejected"] == 1
+        imported = database.connection.execute(
+            "SELECT source_game_id, pgn FROM imported_games"
+        ).fetchone()
+        assert imported["source_game_id"] == accepted.game_id
+        assert imported["pgn"] == accepted.pgn
+    finally:
+        database.close()
+
+
+def test_stage_and_import_replays_committed_record_after_lost_ack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = Database(":memory:")
+    database.migrate()
+    repository = ImportRepository(database)
+    records = [
+        LichessGameRecord(
+            "recover-one",
+            1,
+            '[Event "Recovery one"]\n[White "Alice"]\n[Black "Bob"]\n'
+            '[Result "*"]\n[Variant "Atomic"]\n\n1. e4 *\n',
+        ),
+        LichessGameRecord(
+            "recover-two",
+            2,
+            '[Event "Recovery two"]\n[White "Carol"]\n[Black "Dave"]\n'
+            '[Result "*"]\n[Variant "Atomic"]\n\n1. d4 *\n',
+        ),
+    ]
+    client = _FakeClient(lambda _event: iter(records))
+    run_id = str(uuid.uuid4())
+    real_store = worker.store_prepared_pgn
+    failed_once = False
+
+    def commit_then_lose_ack(*args, **kwargs):
+        nonlocal failed_once
+        result = real_store(*args, **kwargs)
+        if kwargs["record_sequence"] == 1 and not failed_once:
+            failed_once = True
+            raise RuntimeError("simulated lost acknowledgement")
+        return result
+
+    try:
+        monkeypatch.setattr(worker, "store_prepared_pgn", commit_then_lose_ack)
+        with pytest.raises(RuntimeError, match="lost acknowledgement"):
+            stage_and_import_lichess_run(
+                repository,
+                client,
+                tmp_path,
+                "Alice",
+                run_id=run_id,
+                chunk_target_size=2,
+                checkpoint_batch_size=1,
+            )
+
+        interrupted = repository.list_lichess_chunks(run_id)[0]
+        assert interrupted.status == "paused"
+        assert interrupted.cursor == 1
+        assert interrupted.job.processed_games == 1
+
+        monkeypatch.setattr(worker, "store_prepared_pgn", real_store)
+        resumed = stage_and_import_lichess_run(
+            repository,
+            client,
+            tmp_path,
+            "Alice",
+            run_id=run_id,
+            chunk_target_size=2,
+            checkpoint_batch_size=1,
+        )
+
+        assert resumed.staging.stream_complete is True
+        assert resumed.importing.completed_run is True
+        assert resumed.importing.chunks[0].cursor == 2
+        assert resumed.importing.chunks[0].job.processed_games == 2
+        imported = database.connection.execute(
+            "SELECT source_game_id, pgn FROM imported_games ORDER BY source_game_id"
+        ).fetchall()
+        assert [(row["source_game_id"], row["pgn"]) for row in imported] == [
+            (record.game_id, record.pgn) for record in records
+        ]
+    finally:
+        database.close()
+
+
+def test_stage_and_import_recovers_completed_chunk_before_run_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = Database(":memory:")
+    database.migrate()
+    repository = ImportRepository(database)
+    run_id = str(uuid.uuid4())
+    client = _FakeClient(lambda _event: iter([_game("completed-before-run")]))
+    finish_run = repository.finish_lichess_run
+    fail_once = True
+
+    def fail_before_run_completion(target_run_id: str):
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise RuntimeError("simulated interruption before run completion")
+        return finish_run(target_run_id)
+
+    try:
+        monkeypatch.setattr(
+            repository, "finish_lichess_run", fail_before_run_completion
+        )
+        with pytest.raises(RuntimeError, match="before run completion"):
+            stage_and_import_lichess_run(
+                repository,
+                client,
+                tmp_path,
+                "Alice",
+                run_id=run_id,
+                chunk_target_size=1,
+                checkpoint_batch_size=1,
+            )
+
+        completed_chunk = repository.list_lichess_chunks(run_id)[0]
+        assert completed_chunk.status == "completed"
+        interrupted_run = repository.get_lichess_run(run_id)
+        assert interrupted_run is not None
+        assert interrupted_run.job.status != "completed"
+
+        monkeypatch.setattr(repository, "finish_lichess_run", finish_run)
+        resumed = stage_and_import_lichess_run(
+            repository,
+            client,
+            tmp_path,
+            "Alice",
+            run_id=run_id,
+            chunk_target_size=1,
+            checkpoint_batch_size=1,
+        )
+
+        assert resumed.staging.stream_complete is True
+        assert resumed.importing.completed_run is True
+        assert [chunk.status for chunk in resumed.importing.chunks] == ["completed"]
+    finally:
+        database.close()
+
+
 def test_import_interruption_releases_claim_as_interrupted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
