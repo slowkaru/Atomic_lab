@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping
 
 from atomic_lab.importing.lichess import (
     LichessAPIError,
@@ -18,16 +18,24 @@ from atomic_lab.importing.lichess import (
     LichessPartialStreamError,
 )
 from atomic_lab.importing.lichess_staging import (
+    ChunkFinalizationMetadata,
     DEFAULT_MAX_CHUNK_BYTES,
     DEFAULT_MAX_RECORD_COUNT,
     DurableCheckpoint,
     LichessChunkWriter,
     LichessStagingRecord,
+    MANIFEST_FORMAT_VERSION,
     StagingError,
+    _chunk_operation_lock,
+    _read_seal,
     iter_partial_staging_records,
+    iter_staging_records,
     parse_checkpoint,
+    publish_chunk,
+    recover_chunk,
     serialize_staging_record,
     staging_layout,
+    verify_staging_chunk,
 )
 from atomic_lab.storage.repositories import (
     DEFAULT_LICHESS_CHUNK_SIZE,
@@ -170,10 +178,12 @@ def _iter_durable_prefix(
             continue
         checkpoint = _durable_checkpoint(chunk.staging_checkpoint)
         layout = staging_layout(staging_root, run_id, chunk.sequence)
-        for local_sequence, record in enumerate(
-            iter_partial_staging_records(layout, checkpoint),
-            start=1,
-        ):
+        records = (
+            iter_staging_records(layout)
+            if chunk.finalization is not None
+            else iter_partial_staging_records(layout, checkpoint)
+        )
+        for local_sequence, record in enumerate(records, start=1):
             yield chunk.sequence, local_sequence, record
 
 
@@ -187,6 +197,364 @@ def _claim_chunk(
             f"Lichess chunk {chunk.sequence} is already owned or not claimable"
         )
     return claim
+
+
+def _checkpoint_identity(checkpoint: DurableCheckpoint) -> dict[str, Any]:
+    return json.loads(checkpoint.to_payload().decode("utf-8"))
+
+
+def _has_artifact(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def _seal_metadata_matches_checkpoint(
+    metadata: ChunkFinalizationMetadata,
+    checkpoint: DurableCheckpoint,
+    expected_count: int,
+    first_id: str | None,
+    last_id: str | None,
+) -> bool:
+    return (
+        metadata.run_uuid == checkpoint.run_uuid
+        and metadata.chunk_sequence == checkpoint.chunk_sequence
+        and metadata.record_count == expected_count == checkpoint.record_count
+        and metadata.payload_byte_length == checkpoint.byte_offset
+        and metadata.sha256 == checkpoint.prefix_sha256
+        and metadata.first_id == first_id
+        and metadata.last_id == last_id
+    )
+
+
+def _read_and_verify_partial_seal(
+    layout: Any,
+    checkpoint: DurableCheckpoint,
+    expected_count: int,
+) -> tuple[ChunkFinalizationMetadata, str]:
+    first_id = None
+    last_id = None
+    record_count = 0
+    with _chunk_operation_lock(layout):
+        metadata = _read_seal(layout)
+        seal_bytes = layout.seal_path.read_bytes()
+        for record in iter_partial_staging_records(layout, checkpoint):
+            if first_id is None:
+                first_id = record.id
+            last_id = record.id
+            record_count += 1
+    if record_count != expected_count or not _seal_metadata_matches_checkpoint(
+        metadata,
+        checkpoint,
+        expected_count,
+        first_id,
+        last_id,
+    ):
+        raise LichessStagingImportError(
+            "Durable seal does not match the closed chunk checkpoint and records"
+        )
+    return metadata, hashlib.sha256(seal_bytes).hexdigest()
+
+
+def _finalization_intent(
+    checkpoint: DurableCheckpoint,
+    metadata: ChunkFinalizationMetadata,
+    seal_sha256: str,
+) -> dict[str, Any]:
+    return {
+        "state": "intent",
+        "checkpoint_identity": _checkpoint_identity(checkpoint),
+        "seal_identity": {
+            "run_uuid": metadata.run_uuid,
+            "chunk_sequence": metadata.chunk_sequence,
+            "sha256": seal_sha256,
+        },
+        "payload_sha256": metadata.sha256,
+        "manifest_identity": {
+            "run_uuid": metadata.run_uuid,
+            "chunk_sequence": metadata.chunk_sequence,
+            "format_version": MANIFEST_FORMAT_VERSION,
+            "payload_sha256": metadata.sha256,
+        },
+        "manifest_sha256": None,
+        "verified_record_count": None,
+    }
+
+
+def _verify_published_finalization(
+    chunk: LichessChunkRecord,
+    checkpoint: DurableCheckpoint,
+    finalization: dict[str, Any],
+    staging_root: str | os.PathLike[str],
+) -> dict[str, Any]:
+    layout = staging_layout(staging_root, chunk.run_id, chunk.sequence)
+    if _has_artifact(layout.seal_path):
+        verified = recover_chunk(layout)
+    else:
+        with _chunk_operation_lock(layout):
+            verified = verify_staging_chunk(layout)
+    manifest = verified.manifest
+    manifest_sha256 = hashlib.sha256(manifest.to_payload()).hexdigest()
+    if (
+        manifest.run_uuid != chunk.run_id
+        or manifest.chunk_sequence != chunk.sequence
+        or manifest.record_count != chunk.input_games
+        or manifest.record_count != checkpoint.record_count
+        or manifest.sha256 != checkpoint.prefix_sha256
+        or manifest.payload_byte_length != checkpoint.byte_offset
+        or manifest.run_uuid != finalization["manifest_identity"]["run_uuid"]
+        or manifest.chunk_sequence
+        != finalization["manifest_identity"]["chunk_sequence"]
+        or manifest.manifest_format_version
+        != finalization["manifest_identity"]["format_version"]
+        or manifest.sha256
+        != finalization["manifest_identity"]["payload_sha256"]
+        or finalization["payload_sha256"] != checkpoint.prefix_sha256
+        or (
+            finalization["state"] == "verified"
+            and (
+                finalization["manifest_sha256"] != manifest_sha256
+                or finalization["verified_record_count"] != manifest.record_count
+            )
+        )
+    ):
+        raise LichessStagingImportError(
+            "Published staging artifacts disagree with persisted finalization intent"
+        )
+    verified_state = dict(finalization)
+    verified_state["state"] = "verified"
+    verified_state["manifest_sha256"] = manifest_sha256
+    verified_state["verified_record_count"] = manifest.record_count
+    return verified_state
+
+
+def _ensure_finalization_intent(
+    claim: LichessChunkClaim,
+    chunk: LichessChunkRecord,
+    staging_root: str | os.PathLike[str],
+) -> tuple[LichessChunkRecord, ChunkFinalizationMetadata, bool]:
+    claim.renew(lease_seconds=300)
+    if (
+        not chunk.input_closed
+        or chunk.input_games is None
+        or chunk.input_games <= 0
+        or chunk.progress["ndjson_received"] != chunk.input_games
+        or chunk.progress["staged"] != chunk.input_games
+        or chunk.staging_checkpoint is None
+    ):
+        raise LichessStagingImportError(
+            "Only non-empty chunks with closed, durable, matching input can be finalized"
+        )
+    checkpoint = _durable_checkpoint(chunk.staging_checkpoint)
+    if checkpoint.record_count != chunk.input_games:
+        raise LichessStagingImportError(
+            "Closed chunk count does not match its durable checkpoint"
+        )
+    layout = staging_layout(staging_root, chunk.run_id, chunk.sequence)
+    has_seal = _has_artifact(layout.seal_path)
+    has_payload = _has_artifact(layout.payload_path)
+    has_manifest = _has_artifact(layout.manifest_path)
+
+    if chunk.finalization is not None:
+        finalization = chunk.finalization
+        if finalization["checkpoint_identity"] != _checkpoint_identity(checkpoint):
+            raise LichessStagingImportError(
+                "Persisted finalization is bound to another durable checkpoint"
+            )
+        if has_seal:
+            with _chunk_operation_lock(layout):
+                metadata = _read_seal(layout)
+                seal_sha256 = hashlib.sha256(
+                    layout.seal_path.read_bytes()
+                ).hexdigest()
+            if _has_artifact(layout.partial_path):
+                metadata, partial_seal_sha256 = _read_and_verify_partial_seal(
+                    layout, checkpoint, chunk.input_games
+                )
+                if partial_seal_sha256 != seal_sha256:
+                    raise LichessStagingImportError(
+                        "Durable seal changed while reconciling its partial payload"
+                    )
+            elif not has_payload:
+                raise LichessStagingImportError(
+                    "Persisted seal has neither its partial nor published payload"
+                )
+            if (
+                finalization["seal_identity"]["sha256"] != seal_sha256
+                or metadata.sha256 != finalization["payload_sha256"]
+                or not _seal_metadata_matches_checkpoint(
+                    metadata,
+                    checkpoint,
+                    chunk.input_games,
+                    metadata.first_id,
+                    metadata.last_id,
+                )
+            ):
+                raise LichessStagingImportError(
+                    "Durable seal conflicts with persisted finalization intent"
+                )
+            return chunk, metadata, False
+        if not (has_payload and has_manifest):
+            raise LichessStagingImportError(
+                "Finalization intent has neither its seal nor a fully published chunk"
+            )
+        return chunk, ChunkFinalizationMetadata(
+            run_uuid=checkpoint.run_uuid,
+            chunk_sequence=checkpoint.chunk_sequence,
+            record_count=checkpoint.record_count,
+            payload_byte_length=checkpoint.byte_offset,
+            sha256=checkpoint.prefix_sha256,
+            first_id=None,
+            last_id=None,
+        ), False
+
+    created_seal = False
+    if has_seal:
+        if has_payload or has_manifest or not _has_artifact(layout.partial_path):
+            raise LichessStagingImportError(
+                "Unexpected publication artifacts exist before finalization intent"
+            )
+        metadata, seal_sha256 = _read_and_verify_partial_seal(
+            layout, checkpoint, chunk.input_games
+        )
+    else:
+        if has_payload or has_manifest:
+            raise LichessStagingImportError(
+                "Published artifacts exist without persisted finalization intent"
+            )
+        writer = LichessChunkWriter.resume(
+            staging_root,
+            chunk.run_id,
+            chunk.sequence,
+            checkpoint,
+            max_record_count=min(
+                DEFAULT_MAX_RECORD_COUNT, chunk.chunk_target_size
+            ),
+            max_chunk_bytes=DEFAULT_MAX_CHUNK_BYTES,
+        )
+        try:
+            final_checkpoint = writer.flush_checkpoint()
+        finally:
+            writer.close()
+        if final_checkpoint != checkpoint:
+            raise LichessStagingImportError(
+                "Final payload checkpoint differs from the persisted durable prefix"
+            )
+        chunk = claim.record_progress(staging_checkpoint=final_checkpoint)
+
+        writer = LichessChunkWriter.resume(
+            staging_root,
+            chunk.run_id,
+            chunk.sequence,
+            final_checkpoint,
+            max_record_count=min(
+                DEFAULT_MAX_RECORD_COUNT, chunk.chunk_target_size
+            ),
+            max_chunk_bytes=DEFAULT_MAX_CHUNK_BYTES,
+        )
+        try:
+            metadata = writer.prepare_seal()
+        except Exception:
+            writer.abort()
+            raise
+        else:
+            writer.close()
+        created_seal = True
+        metadata, seal_sha256 = _read_and_verify_partial_seal(
+            layout, final_checkpoint, chunk.input_games
+        )
+
+    if not _seal_metadata_matches_checkpoint(
+        metadata,
+        checkpoint,
+        chunk.input_games,
+        metadata.first_id,
+        metadata.last_id,
+    ):
+        raise LichessStagingImportError(
+            "Prepared seal does not match the final durable checkpoint"
+        )
+    intent = _finalization_intent(checkpoint, metadata, seal_sha256)
+    chunk = claim.record_finalization(intent)
+    return chunk, metadata, created_seal
+
+
+def _recover_finalization(
+    repository: ImportRepository,
+    claim: LichessChunkClaim,
+    chunk: LichessChunkRecord,
+    staging_root: str | os.PathLike[str],
+) -> LichessChunkRecord:
+    chunk, metadata, created_seal = _ensure_finalization_intent(
+        claim,
+        chunk,
+        staging_root,
+    )
+    checkpoint = _durable_checkpoint(chunk.staging_checkpoint)
+    layout = staging_layout(staging_root, chunk.run_id, chunk.sequence)
+    if chunk.finalization is None:
+        raise LichessStagingImportError(
+            "Finalization intent was not persisted before publication"
+        )
+    if chunk.finalization["state"] == "intent":
+        if created_seal:
+            claim.renew(lease_seconds=300)
+            publish_chunk(layout, metadata)
+        elif _has_artifact(layout.seal_path) or (
+            _has_artifact(layout.payload_path)
+            and _has_artifact(layout.manifest_path)
+        ):
+            claim.renew(lease_seconds=300)
+            recover_chunk(layout)
+        else:
+            claim.renew(lease_seconds=300)
+            publish_chunk(layout, metadata)
+        verified_state = _verify_published_finalization(
+            chunk,
+            checkpoint,
+            chunk.finalization,
+            staging_root,
+        )
+        chunk = claim.record_finalization(verified_state)
+    else:
+        verified_state = _verify_published_finalization(
+            chunk,
+            checkpoint,
+            chunk.finalization,
+            staging_root,
+        )
+        if verified_state != chunk.finalization:
+            raise LichessStagingImportError(
+                "Verified staging finalization changed during recovery"
+            )
+    if chunk.finalization["state"] != "verified":
+        raise LichessStagingImportError(
+            "Staging finalization did not reach verified state"
+        )
+    return chunk
+
+
+def _finalize_closed_chunks(
+    repository: ImportRepository,
+    staging_root: str | os.PathLike[str],
+    run_id: str,
+    claims_by_sequence: dict[int, LichessChunkClaim],
+) -> None:
+    for chunk in repository.list_lichess_chunks(run_id):
+        if not chunk.input_closed:
+            continue
+        claim = claims_by_sequence.get(chunk.sequence)
+        if claim is None:
+            raise LichessStagingImportError(
+                f"Closed Lichess chunk {chunk.sequence} has no active claim"
+            )
+        claim.renew(lease_seconds=300)
+        finalized = _recover_finalization(
+            repository,
+            claim,
+            chunk,
+            staging_root,
+        )
+        if finalized.status != "staged":
+            claim.transition("staged")
 
 
 def _claim_and_verify_existing_chunks(
@@ -237,6 +605,20 @@ def _claim_and_verify_existing_chunks(
                 raise LichessStagingImportError(
                     f"Chunk {chunk.sequence} checkpoint does not match persisted progress"
                 )
+            layout = staging_layout(staging_root, run_id, chunk.sequence)
+            if (
+                chunk.finalization is not None
+                or _has_artifact(layout.seal_path)
+                or _has_artifact(layout.payload_path)
+                or _has_artifact(layout.manifest_path)
+            ):
+                if not chunk.input_closed:
+                    raise LichessStagingImportError(
+                        f"Chunk {chunk.sequence} has finalization artifacts before input was closed"
+                    )
+                _recover_finalization(repository, claim, chunk, staging_root)
+                durable_record_count += checkpoint.record_count
+                continue
             writer = LichessChunkWriter.resume(
                 staging_root,
                 run_id,
@@ -263,12 +645,20 @@ def _failure_cleanup(
     *,
     status: str,
     error: str,
+    preserve_staged: bool = False,
 ) -> None:
     if writer is not None:
         writer.abort()
     for claim in claims:
-        if not claim._released:
-            claim.transition(status, error=error)
+        if claim._released:
+            continue
+        current = claim.repository.get_lichess_chunk(claim.job_id)
+        if current is not None and current.status == "staged":
+            claim.status = "staged"
+            if not preserve_staged:
+                claim._release_lock()
+            continue
+        claim.transition(status, error=error)
 
 
 def stage_lichess_run(
@@ -394,6 +784,7 @@ def stage_lichess_run(
             chunks,
         )
         claims.extend(claims_by_sequence.values())
+        chunks = repository.list_lichess_chunks(run.run_id)
         if run.observed_source_records != durable_count:
             raise LichessStagingImportError(
                 "Run observed count does not match the durable chunk prefixes"
@@ -624,6 +1015,12 @@ def stage_lichess_run(
             append_state = None
 
         if cancelled:
+            _finalize_closed_chunks(
+                repository,
+                staging_root,
+                run.run_id,
+                claims_by_sequence,
+            )
             if not was_complete:
                 repository.record_lichess_stream_termination(
                     run.run_id, "cancelled"
@@ -633,6 +1030,7 @@ def stage_lichess_run(
                 claims,
                 status="paused",
                 error="Lichess staging was cancelled",
+                preserve_staged=True,
             )
             termination_reason = (
                 "stream_exhausted" if was_complete else "cancelled"
@@ -662,6 +1060,12 @@ def stage_lichess_run(
                     run.run_id,
                     observed_source_records,
                 )
+            _finalize_closed_chunks(
+                repository,
+                staging_root,
+                run.run_id,
+                claims_by_sequence,
+            )
             repository.record_lichess_stream_termination(
                 run.run_id,
                 termination_reason,

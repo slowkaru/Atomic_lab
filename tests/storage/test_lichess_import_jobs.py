@@ -102,6 +102,7 @@ def _as_legacy_chunk_checkpoint(
 ) -> dict[str, object]:
     checkpoint.pop("staging_checkpoint", None)
     checkpoint.pop("staging_reconciliation", None)
+    checkpoint.pop("finalization", None)
     checkpoint["version"] = version
     if version == 2:
         for key in ("cursor", "cursor_state", "legacy_cursor", "last_outcome"):
@@ -842,7 +843,14 @@ def test_v2_positive_progress_migrates_readably_without_inventing_cursor() -> No
             key: value
             for key, value in checkpoint.items()
             if key
-            not in {"version", "cursor", "cursor_state", "legacy_cursor", "last_outcome"}
+            not in {
+                "version",
+                "cursor",
+                "cursor_state",
+                "legacy_cursor",
+                "last_outcome",
+                "finalization",
+            }
         }
         with database.transaction() as connection:
             connection.execute(
@@ -873,6 +881,7 @@ def test_v2_positive_progress_migrates_readably_without_inventing_cursor() -> No
                 "last_outcome",
                 "staging_checkpoint",
                 "staging_reconciliation",
+                "finalization",
             }
         }
         assert migrated_metadata == original_metadata

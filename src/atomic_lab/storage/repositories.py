@@ -17,6 +17,7 @@ from typing import Any, Literal, Mapping
 from atomic_lab.importing.lichess_staging import (
     DurableCheckpoint,
     StagingVerificationError,
+    MANIFEST_FORMAT_VERSION,
     parse_checkpoint,
 )
 from atomic_lab.storage.database import CROSS_PROCESS_WRITE_TIMEOUT, Database
@@ -310,7 +311,34 @@ _LICHESS_RUN_CHECKPOINT_KEYS = _LICHESS_RUN_V4_CHECKPOINT_KEYS | frozenset(
     }
 )
 _LICHESS_CHUNK_CHECKPOINT_KEYS = _LICHESS_CHUNK_V4_CHECKPOINT_KEYS | frozenset(
-    {"staging_checkpoint", "staging_reconciliation"}
+    {"staging_checkpoint", "staging_reconciliation", "finalization"}
+)
+_LICHESS_FINALIZATION_KEYS = frozenset(
+    {
+        "state",
+        "checkpoint_identity",
+        "seal_identity",
+        "payload_sha256",
+        "manifest_identity",
+        "manifest_sha256",
+        "verified_record_count",
+    }
+)
+_LICHESS_CHECKPOINT_IDENTITY_KEYS = frozenset(
+    {
+        "byte_offset",
+        "chunk_sequence",
+        "format_version",
+        "prefix_sha256",
+        "record_count",
+        "run_uuid",
+    }
+)
+_LICHESS_SEAL_IDENTITY_KEYS = frozenset(
+    {"run_uuid", "chunk_sequence", "sha256"}
+)
+_LICHESS_MANIFEST_IDENTITY_KEYS = frozenset(
+    {"run_uuid", "chunk_sequence", "format_version", "payload_sha256"}
 )
 _LICHESS_TERMINATION_REASONS = frozenset(
     {
@@ -403,6 +431,7 @@ class LichessChunkRecord:
     legacy_cursor: bool = False
     staging_checkpoint: dict[str, Any] | None = None
     staging_reconciliation: str = "uninitialized"
+    finalization: dict[str, Any] | None = None
 
     @property
     def status(self) -> str:
@@ -489,6 +518,14 @@ class LichessChunkClaim:
             staged=staged,
             staging_checkpoint=staging_checkpoint,
             observed_source_records=observed_source_records,
+        )
+
+    def record_finalization(
+        self, finalization: Mapping[str, Any]
+    ) -> LichessChunkRecord:
+        self._assert_thread()
+        return self.repository._record_lichess_chunk_finalization(
+            self, finalization=finalization
         )
 
     def close_input(self, *, expected_games: int) -> LichessChunkRecord:
@@ -835,6 +872,8 @@ class ImportRepository:
                 "recovered_at",
                 "recovered_abandoned_mutex",
             }
+            if version == LICHESS_CHECKPOINT_VERSION:
+                required_keys = required_keys - {"finalization"}
             if version in {3, 4}:
                 required_keys = required_keys - {"cursor_state"}
             if not allowed_keys.issuperset(checkpoint.keys()) or not required_keys.issubset(
@@ -925,6 +964,7 @@ class ImportRepository:
                 {
                     "staging_checkpoint": None,
                     "staging_reconciliation": "legacy_unreconciled",
+                    "finalization": None,
                 }
             )
         serialized = self._serialize_checkpoint(checkpoint)
@@ -1077,6 +1117,93 @@ class ImportRepository:
             )
         ):
             raise ValueError("Lichess export identity contains invalid values")
+        return result
+
+    @staticmethod
+    def _validate_finalization(
+        finalization: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        try:
+            result = dict(finalization)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Lichess finalization must be a mapping") from exc
+        if result.keys() != _LICHESS_FINALIZATION_KEYS:
+            raise ValueError("Lichess finalization has an invalid shape")
+
+        checkpoint_identity = result.get("checkpoint_identity")
+        if (
+            not isinstance(checkpoint_identity, dict)
+            or checkpoint_identity.keys() != _LICHESS_CHECKPOINT_IDENTITY_KEYS
+        ):
+            raise ValueError("Lichess finalization checkpoint identity is invalid")
+        try:
+            parsed_checkpoint = parse_checkpoint(
+                json.dumps(
+                    checkpoint_identity,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ).encode("utf-8")
+            )
+        except (
+            TypeError,
+            ValueError,
+            UnicodeEncodeError,
+            StagingVerificationError,
+        ) as exc:
+            raise ValueError(
+                "Lichess finalization checkpoint identity is invalid"
+            ) from exc
+
+        def valid_sha256(value: object) -> bool:
+            return (
+                isinstance(value, str)
+                and len(value) == 64
+                and value == value.lower()
+                and all(char in "0123456789abcdef" for char in value)
+            )
+
+        seal_identity = result.get("seal_identity")
+        manifest_identity = result.get("manifest_identity")
+        if (
+            not isinstance(seal_identity, dict)
+            or seal_identity.keys() != _LICHESS_SEAL_IDENTITY_KEYS
+            or seal_identity.get("run_uuid") != parsed_checkpoint.run_uuid
+            or type(seal_identity.get("chunk_sequence")) is not int
+            or seal_identity["chunk_sequence"] != parsed_checkpoint.chunk_sequence
+            or not valid_sha256(seal_identity.get("sha256"))
+            or not valid_sha256(result.get("payload_sha256"))
+            or result["payload_sha256"] != parsed_checkpoint.prefix_sha256
+            or not isinstance(manifest_identity, dict)
+            or manifest_identity.keys() != _LICHESS_MANIFEST_IDENTITY_KEYS
+            or manifest_identity.get("run_uuid") != parsed_checkpoint.run_uuid
+            or type(manifest_identity.get("chunk_sequence")) is not int
+            or manifest_identity["chunk_sequence"] != parsed_checkpoint.chunk_sequence
+            or type(manifest_identity.get("format_version")) is not int
+            or manifest_identity["format_version"] != MANIFEST_FORMAT_VERSION
+            or manifest_identity.get("payload_sha256") != result["payload_sha256"]
+        ):
+            raise ValueError("Lichess finalization artifact identity is invalid")
+
+        state = result.get("state")
+        manifest_sha256 = result.get("manifest_sha256")
+        verified_record_count = result.get("verified_record_count")
+        if state == "intent":
+            if manifest_sha256 is not None or verified_record_count is not None:
+                raise ValueError("Lichess finalization intent contains verification data")
+        elif state == "verified":
+            if (
+                not valid_sha256(manifest_sha256)
+                or type(verified_record_count) is not int
+                or verified_record_count < 1
+                or verified_record_count != parsed_checkpoint.record_count
+            ):
+                raise ValueError("Lichess verified finalization metadata is invalid")
+        else:
+            raise ValueError("Lichess finalization state is invalid")
+
+        result["checkpoint_identity"] = json.loads(
+            parsed_checkpoint.to_payload().decode("utf-8")
+        )
         return result
 
     @staticmethod
@@ -1312,9 +1439,27 @@ class ImportRepository:
                 staging_checkpoint = json.loads(
                     parsed_staging_checkpoint.to_payload().decode("utf-8")
                 )
+            finalization = checkpoint.get("finalization")
+            if finalization is not None:
+                try:
+                    finalization = ImportRepository._validate_finalization(
+                        finalization
+                    )
+                except ValueError as exc:
+                    raise LichessImportCheckpointError(
+                        f"Import job {job.id} has invalid V5 finalization metadata"
+                    ) from exc
+                if (
+                    staging_checkpoint is None
+                    or finalization["checkpoint_identity"] != staging_checkpoint
+                ):
+                    raise LichessImportCheckpointError(
+                        f"Import job {job.id} finalization checkpoint disagrees with durable progress"
+                    )
         elif checkpoint["version"] != LICHESS_CHECKPOINT_VERSION:
             staging_checkpoint = None
             staging_reconciliation = "legacy_unreconciled"
+            finalization = None
         input_closed = checkpoint.get("input_closed")
         input_games = checkpoint.get("input_games")
         if type(input_closed) is not bool or (
@@ -1327,6 +1472,17 @@ class ImportRepository:
         ) or (not input_closed and input_games is not None):
             raise LichessImportCheckpointError(
                 f"Import job {job.id} has invalid Lichess input-closure metadata"
+            )
+        if finalization is not None and (
+            not input_closed
+            or input_games <= 0
+            or progress["ndjson_received"] != input_games
+            or progress["staged"] != input_games
+            or finalization["verified_record_count"] is not None
+            and finalization["verified_record_count"] != input_games
+        ):
+            raise LichessImportCheckpointError(
+                f"Import job {job.id} finalization disagrees with closed chunk input"
             )
         lease = checkpoint.get("lease")
         if lease is not None and (
@@ -1555,6 +1711,7 @@ class ImportRepository:
             legacy_cursor=checkpoint["legacy_cursor"],
             staging_checkpoint=staging_checkpoint,
             staging_reconciliation=staging_reconciliation,
+            finalization=finalization,
         )
 
     def create_lichess_run(
@@ -2047,6 +2204,7 @@ class ImportRepository:
                 "last_outcome": None,
                 "staging_checkpoint": None,
                 "staging_reconciliation": "uninitialized",
+                "finalization": None,
             }
             cursor = connection.execute(
                 """
@@ -2758,6 +2916,76 @@ class ImportRepository:
                 )
                 assert persisted_run is not None
                 self._run_record(persisted_run)
+            updated = self._job_from_row(
+                connection.execute(
+                    "SELECT * FROM import_jobs WHERE id = ?", (job.id,)
+                ).fetchone()
+            )
+            assert updated is not None
+            return self._chunk_record(updated)
+
+    def _record_lichess_chunk_finalization(
+        self,
+        claim: LichessChunkClaim,
+        *,
+        finalization: Mapping[str, Any],
+    ) -> LichessChunkRecord:
+        try:
+            normalized = self._validate_finalization(finalization)
+        except ValueError:
+            raise
+        now = time.time()
+        with self.database.transaction(timeout=None) as connection:
+            self._begin_immediate(connection)
+            job, checkpoint = self._claimed_chunk_in_transaction(
+                connection, claim, now=now
+            )
+            current = self._chunk_record(job)
+            if job.status not in {"downloading", "staged"}:
+                raise ValueError("Only a downloaded chunk can be finalized")
+            if (
+                not current.input_closed
+                or current.input_games is None
+                or current.input_games <= 0
+                or current.progress["ndjson_received"] != current.input_games
+                or current.progress["staged"] != current.input_games
+            ):
+                raise ValueError(
+                    "Chunk finalization requires closed input with matching non-empty progress"
+                )
+            if (
+                current.staging_checkpoint is None
+                or normalized["checkpoint_identity"] != current.staging_checkpoint
+            ):
+                raise ValueError(
+                    "Finalization checkpoint does not match persisted durable progress"
+                )
+
+            existing = current.finalization
+            if existing is None:
+                if normalized["state"] != "intent":
+                    raise ValueError(
+                        "Finalization must persist intent before verification"
+                    )
+            elif existing == normalized:
+                return current
+            elif (
+                existing["state"] != "intent"
+                or normalized["state"] != "verified"
+                or any(
+                    existing[key] != normalized[key]
+                    for key in (
+                        "checkpoint_identity",
+                        "seal_identity",
+                        "payload_sha256",
+                        "manifest_identity",
+                    )
+                )
+            ):
+                raise ValueError("Lichess finalization state cannot be changed or reversed")
+
+            checkpoint["finalization"] = normalized
+            self._save_claimed_chunk(connection, job, checkpoint)
             updated = self._job_from_row(
                 connection.execute(
                     "SELECT * FROM import_jobs WHERE id = ?", (job.id,)

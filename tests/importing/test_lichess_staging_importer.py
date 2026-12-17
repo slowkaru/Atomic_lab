@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from typing import Callable, Iterator
@@ -127,20 +129,14 @@ def test_frozen_export_identity_cap_and_exact_pgn_staging(
         ]
         assert [chunk.sequence for chunk in result.chunks] == [1, 2]
         assert [chunk.progress["staged"] for chunk in result.chunks] == [2, 1]
-        assert all(chunk.status == "downloading" for chunk in result.chunks)
+        assert all(chunk.status == "staged" for chunk in result.chunks)
+        assert all(chunk.finalization["state"] == "verified" for chunk in result.chunks)
         assert all(chunk.input_closed for chunk in result.chunks)
         staged = [
             record
             for chunk in result.chunks
-            for record in staging.iter_partial_staging_records(
-                staging.staging_layout(tmp_path, result.run.run_id, chunk.sequence),
-                staging.parse_checkpoint(
-                    json.dumps(
-                        chunk.staging_checkpoint,
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ).encode("utf-8")
-                ),
+            for record in staging.iter_staging_records(
+                staging.staging_layout(tmp_path, result.run.run_id, chunk.sequence)
             )
         ]
         assert [record.pgn for record in staged] == [game.pgn for game in records]
@@ -300,15 +296,8 @@ def test_filesystem_ahead_is_truncated_then_partial_prefix_replays(
         recovered_records = [
             record.id
             for chunk in result.chunks
-            for record in staging.iter_partial_staging_records(
+            for record in staging.iter_staging_records(
                 staging.staging_layout(tmp_path, run_id, chunk.sequence),
-                staging.parse_checkpoint(
-                    json.dumps(
-                        chunk.staging_checkpoint,
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ).encode("utf-8")
-                ),
             )
         ]
         assert recovered_records == ["one", "two", "three"]
@@ -372,6 +361,96 @@ def test_cancellation_does_not_close_input_or_mark_stream_complete(
         assert result.stream_complete is False
         assert result.run.stream_termination == "cancelled"
         assert result.chunks == ()
+    finally:
+        database.close()
+
+
+def test_midstream_cancellation_keeps_partial_chunk_open_and_resumable(
+    tmp_path: Path,
+) -> None:
+    database, repository = _repository()
+    run_id = str(uuid.uuid4())
+    cancel = Event()
+
+    def cancelled_stream() -> Iterator[LichessGameRecord]:
+        yield _game("one", 1)
+        cancel.set()
+        yield _game("two", 2)
+
+    try:
+        cancelled = importer.stage_lichess_run(
+            repository,
+            _FakeClient(cancelled_stream),
+            tmp_path,
+            "Alice",
+            run_id=run_id,
+            chunk_target_size=3,
+            checkpoint_batch_size=1,
+            cancel_event=cancel,
+        )
+        chunk = cancelled.chunks[0]
+        layout = staging.staging_layout(tmp_path, run_id, chunk.sequence)
+        assert cancelled.termination_reason == "cancelled"
+        assert chunk.input_closed is False
+        assert chunk.status == "paused"
+        assert chunk.finalization is None
+        assert layout.partial_path.exists()
+        assert not layout.seal_path.exists()
+        _release_claims(cancelled)
+
+        resumed = importer.stage_lichess_run(
+            repository,
+            _FakeClient(lambda: iter([_game("one", 1), _game("two", 2)])),
+            tmp_path,
+            "Alice",
+            run_id=run_id,
+            checkpoint_batch_size=1,
+        )
+        assert resumed.termination_reason == "stream_exhausted"
+        assert resumed.chunks[0].status == "staged"
+        assert resumed.chunks[0].finalization["state"] == "verified"
+        _release_claims(resumed)
+    finally:
+        database.close()
+
+
+def test_unexpected_publication_artifact_is_preserved_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database, repository = _repository()
+    real_finalize = importer._finalize_closed_chunks
+    run_id = str(uuid.uuid4())
+    try:
+        monkeypatch.setattr(importer, "_finalize_closed_chunks", lambda *args: None)
+        partial = importer.stage_lichess_run(
+            repository,
+            _FakeClient(lambda: iter([_game("one", 1)])),
+            tmp_path,
+            "Alice",
+            run_id=run_id,
+            checkpoint_batch_size=1,
+        )
+        chunk = partial.chunks[0]
+        layout = staging.staging_layout(tmp_path, run_id, chunk.sequence)
+        conflicting_payload = b"unrecognized published payload"
+        layout.payload_path.write_bytes(conflicting_payload)
+        _release_claims(partial)
+
+        monkeypatch.setattr(importer, "_finalize_closed_chunks", real_finalize)
+        with pytest.raises(
+            importer.LichessStagingImportError,
+            match="Published artifacts exist without persisted finalization intent",
+        ):
+            importer.stage_lichess_run(
+                repository,
+                _FakeClient(lambda: iter([_game("one", 1)])),
+                tmp_path,
+                "Alice",
+                run_id=run_id,
+                checkpoint_batch_size=1,
+            )
+        assert layout.payload_path.read_bytes() == conflicting_payload
+        assert layout.partial_path.exists()
     finally:
         database.close()
 
@@ -449,7 +528,7 @@ def test_additional_source_records_after_verified_exhaustion_abort_recovery(
         )
         chunk = completed.chunks[0]
         layout = staging.staging_layout(tmp_path, run_id, chunk.sequence)
-        before = layout.partial_path.read_bytes()
+        before = layout.payload_path.read_bytes()
         completed.claims[0].release()
         with pytest.raises(importer.LichessStagingReplayError, match="exhaustion"):
             importer.stage_lichess_run(
@@ -463,7 +542,7 @@ def test_additional_source_records_after_verified_exhaustion_abort_recovery(
         assert saved_run is not None
         assert saved_run.stream_complete is True
         assert saved_run.stream_termination == "stream_exhausted"
-        assert layout.partial_path.read_bytes() == before
+        assert layout.payload_path.read_bytes() == before
     finally:
         database.close()
 
@@ -561,4 +640,291 @@ def test_oversized_record_fails_without_importing_or_advancing_cursor(
             "SELECT COUNT(*) FROM imported_positions"
         ).fetchone()[0] == 0
     finally:
+        database.close()
+
+
+def test_finalization_persists_checkpoint_before_seal_and_staged_transition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database, repository = _repository()
+    events: list[str] = []
+    real_fsync = staging._fsync_file
+    real_close_input = LichessChunkClaim.close_input
+    real_record_progress = LichessChunkClaim.record_progress
+    real_prepare_seal = staging.LichessChunkWriter.prepare_seal
+    real_record_finalization = LichessChunkClaim.record_finalization
+    real_publish = importer.publish_chunk
+    real_verify = importer.verify_staging_chunk
+    real_transition = LichessChunkClaim.transition
+
+    def record_fsync(path: Path) -> None:
+        real_fsync(path)
+        events.append("fsync")
+
+    def close_input(self: LichessChunkClaim, *, expected_games: int):
+        result = real_close_input(self, expected_games=expected_games)
+        events.append("input_closed")
+        return result
+
+    def record_progress(self: LichessChunkClaim, **kwargs):
+        result = real_record_progress(self, **kwargs)
+        if kwargs.get("staging_checkpoint") is not None and not kwargs.get("discovered"):
+            events.append("checkpoint")
+        return result
+
+    def prepare_seal(writer: staging.LichessChunkWriter):
+        metadata = real_prepare_seal(writer)
+        events.append("seal")
+        return metadata
+
+    def record_finalization(self: LichessChunkClaim, finalization):
+        events.append(finalization["state"])
+        return real_record_finalization(self, finalization)
+
+    def publish(layout, metadata):
+        events.append("publish")
+        return real_publish(layout, metadata)
+
+    def verify(layout):
+        result = real_verify(layout)
+        events.append("verify")
+        return result
+
+    def transition(self: LichessChunkClaim, status: str, *, error=None):
+        result = real_transition(self, status, error=error)
+        if status == "staged":
+            events.append("staged")
+        return result
+
+    monkeypatch.setattr(staging, "_fsync_file", record_fsync)
+    monkeypatch.setattr(LichessChunkClaim, "close_input", close_input)
+    monkeypatch.setattr(LichessChunkClaim, "record_progress", record_progress)
+    monkeypatch.setattr(staging.LichessChunkWriter, "prepare_seal", prepare_seal)
+    monkeypatch.setattr(LichessChunkClaim, "record_finalization", record_finalization)
+    monkeypatch.setattr(importer, "publish_chunk", publish)
+    monkeypatch.setattr(importer, "verify_staging_chunk", verify)
+    monkeypatch.setattr(LichessChunkClaim, "transition", transition)
+
+    try:
+        result = importer.stage_lichess_run(
+            repository,
+            _FakeClient(lambda: iter([_game("one", 1)])),
+            tmp_path,
+            "Alice",
+            chunk_target_size=3,
+            checkpoint_batch_size=1,
+        )
+        closed_index = events.index("input_closed")
+        checkpoint_index = events.index("checkpoint", closed_index)
+        seal_index = events.index("seal", checkpoint_index)
+        intent_index = events.index("intent", seal_index)
+        publish_index = events.index("publish", intent_index)
+        verify_index = events.index("verify", publish_index)
+        verified_index = events.index("verified", verify_index)
+        staged_index = events.index("staged", verified_index)
+        assert events.index("fsync", closed_index) < checkpoint_index
+        assert checkpoint_index < seal_index < intent_index
+        assert intent_index < publish_index < verify_index < verified_index < staged_index
+        chunk = result.chunks[0]
+        assert chunk.finalization is not None
+        assert chunk.finalization["checkpoint_identity"] == chunk.staging_checkpoint
+        assert chunk.finalization["payload_sha256"] == chunk.staging_checkpoint["prefix_sha256"]
+        assert chunk.finalization["verified_record_count"] == 1
+        assert chunk.status == "staged"
+        assert not result.claims[0]._released
+        _release_claims(result)
+    finally:
+        database.close()
+
+
+@pytest.mark.parametrize(
+    "crash_phase",
+    [
+        "final-checkpoint",
+        "checkpoint",
+        "seal",
+        "intent",
+        "payload",
+        "manifest",
+        "staged",
+    ],
+)
+def test_finalization_recovers_after_each_publication_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    crash_phase: str,
+) -> None:
+    database, repository = _repository()
+    run_id = str(uuid.uuid4())
+    record = _game("recovered", 1)
+    failed_once = False
+    real_record_progress = LichessChunkClaim.record_progress
+    real_prepare_seal = staging.LichessChunkWriter.prepare_seal
+    real_record_finalization = LichessChunkClaim.record_finalization
+    real_publish = importer.publish_chunk
+    real_publish_manifest = staging._publish_manifest
+    real_verify = importer.verify_staging_chunk
+    real_transition = LichessChunkClaim.transition
+
+    def fail() -> None:
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise RuntimeError(f"simulated crash after {crash_phase}")
+
+    if crash_phase == "final-checkpoint":
+        def record_progress(self: LichessChunkClaim, **kwargs):
+            current = self.repository.get_lichess_chunk(self.job_id)
+            if (
+                kwargs.get("staging_checkpoint") is not None
+                and not kwargs.get("discovered")
+                and current is not None
+                and current.input_closed
+            ):
+                fail()
+            return real_record_progress(self, **kwargs)
+
+        monkeypatch.setattr(LichessChunkClaim, "record_progress", record_progress)
+    elif crash_phase == "checkpoint":
+        def prepare_seal(writer: staging.LichessChunkWriter):
+            fail()
+            return real_prepare_seal(writer)
+
+        monkeypatch.setattr(staging.LichessChunkWriter, "prepare_seal", prepare_seal)
+    elif crash_phase == "seal":
+        def record_finalization(self: LichessChunkClaim, finalization):
+            if finalization["state"] == "intent":
+                fail()
+            return real_record_finalization(self, finalization)
+
+        monkeypatch.setattr(
+            LichessChunkClaim, "record_finalization", record_finalization
+        )
+    elif crash_phase == "intent":
+        def publish(layout, metadata):
+            fail()
+            return real_publish(layout, metadata)
+
+        monkeypatch.setattr(importer, "publish_chunk", publish)
+    elif crash_phase == "payload":
+        def publish_manifest(layout, manifest):
+            fail()
+            return real_publish_manifest(layout, manifest)
+
+        monkeypatch.setattr(staging, "_publish_manifest", publish_manifest)
+    elif crash_phase == "manifest":
+        def verify(layout):
+            verified = real_verify(layout)
+            fail()
+            return verified
+
+        monkeypatch.setattr(importer, "verify_staging_chunk", verify)
+    else:
+        def transition(self: LichessChunkClaim, status: str, *, error=None):
+            result = real_transition(self, status, error=error)
+            if status == "staged":
+                fail()
+            return result
+
+        monkeypatch.setattr(LichessChunkClaim, "transition", transition)
+
+    try:
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            importer.stage_lichess_run(
+                repository,
+                _FakeClient(lambda: iter([record])),
+                tmp_path,
+                "Alice",
+                run_id=run_id,
+                chunk_target_size=3,
+                checkpoint_batch_size=1,
+            )
+
+        first_chunk = repository.list_lichess_chunks(run_id)[0]
+        layout = staging.staging_layout(tmp_path, run_id, first_chunk.sequence)
+        assert first_chunk.input_closed
+        if crash_phase in {"final-checkpoint", "checkpoint"}:
+            assert first_chunk.finalization is None
+            assert layout.partial_path.exists()
+            assert not layout.seal_path.exists()
+        elif crash_phase == "seal":
+            assert first_chunk.finalization is None
+            assert layout.seal_path.exists()
+        elif crash_phase in {"intent", "payload"}:
+            assert first_chunk.finalization["state"] == "intent"
+            assert layout.seal_path.exists()
+        elif crash_phase in {"manifest", "staged"}:
+            assert first_chunk.finalization["state"] == (
+                "intent" if crash_phase == "manifest" else "verified"
+            )
+            assert layout.payload_path.exists()
+            assert layout.manifest_path.exists()
+
+        monkeypatch.undo()
+        staged_transitions: list[int] = []
+
+        def track_staged_transition(
+            self: LichessChunkClaim, status: str, *, error=None
+        ):
+            if status == "staged":
+                staged_transitions.append(self.job_id)
+            return real_transition(self, status, error=error)
+
+        monkeypatch.setattr(
+            LichessChunkClaim, "transition", track_staged_transition
+        )
+        result = importer.stage_lichess_run(
+            repository,
+            _FakeClient(lambda: iter([record])),
+            tmp_path,
+            "Alice",
+            run_id=run_id,
+            chunk_target_size=3,
+            checkpoint_batch_size=1,
+        )
+        assert result.chunks[0].status == "staged"
+        assert result.chunks[0].finalization["state"] == "verified"
+        assert result.chunks[0].finalization["verified_record_count"] == 1
+        assert list(staging.iter_staging_records(layout))[0].id == "recovered"
+        assert database.connection.execute(
+            "SELECT COUNT(*) FROM imported_games"
+        ).fetchone()[0] == 0
+        assert result.chunks[0].cursor == 0
+        assert staged_transitions == ([] if crash_phase == "staged" else [result.chunks[0].job.id])
+        _release_claims(result)
+    finally:
+        database.close()
+
+
+def test_finalization_requires_matching_closed_input_count_and_thread_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database, repository = _repository()
+    real_finalize = importer._finalize_closed_chunks
+    try:
+        monkeypatch.setattr(importer, "_finalize_closed_chunks", lambda *args: None)
+        result = importer.stage_lichess_run(
+            repository,
+            _FakeClient(lambda: iter([_game("one", 1)])),
+            tmp_path,
+            "Alice",
+            chunk_target_size=3,
+            checkpoint_batch_size=1,
+        )
+        chunk = result.chunks[0]
+        assert chunk.input_closed and chunk.input_games == 1
+        with pytest.raises(importer.LichessStagingImportError, match="closed, durable"):
+            importer._ensure_finalization_intent(
+                result.claims[0],
+                replace(chunk, input_games=2),
+                tmp_path,
+            )
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(result.claims[0].renew)
+            with pytest.raises(RuntimeError, match="owning thread"):
+                future.result()
+        result.claims[0].transition("paused")
+    finally:
+        monkeypatch.setattr(importer, "_finalize_closed_chunks", real_finalize)
         database.close()
