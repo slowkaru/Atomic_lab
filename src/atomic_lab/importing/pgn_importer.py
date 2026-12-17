@@ -212,6 +212,7 @@ def store_pgn_text(
     bump_generation: bool = True,
     chunk_claim: LichessChunkClaim | None = None,
     record_sequence: int | None = None,
+    source_record_sha256: str | None = None,
 ) -> tuple[bool, int]:
     """Import a single PGN from any source through the shared parser.
 
@@ -221,18 +222,63 @@ def store_pgn_text(
     and the original PGN text plus source metadata are stored. Returns
     ``(stored, positions_added)``.
 
+    Lichess staging can supply the canonical whole-record fingerprint; the
+    database PGN hash remains derived from parsed game semantics.
+
     ``bump_generation`` is disabled by bulk importers, which invalidate the
     Explorer caches once per batch rather than once per stored game.
     """
     if record_sequence is not None and chunk_claim is None:
         raise ValueError("record_sequence requires a Lichess chunk claim")
-    prepared = _prepare_pgn(pgn_text, extra_headers=extra_headers)
+    if source_record_sha256 is not None and chunk_claim is None:
+        raise ValueError("source_record_sha256 requires a Lichess chunk claim")
+    prepared = prepare_pgn_text(pgn_text, extra_headers=extra_headers)
+    return store_prepared_pgn(
+        prepared,
+        repository,
+        job_id=job_id,
+        source_kind=source_kind,
+        source_game_id=source_game_id,
+        bump_generation=bump_generation,
+        chunk_claim=chunk_claim,
+        record_sequence=record_sequence,
+        source_record_sha256=source_record_sha256,
+    )
+
+
+def store_prepared_pgn(
+    prepared: _PreparedPGN,
+    repository: ImportRepository,
+    *,
+    job_id: int,
+    source_kind: str,
+    source_game_id: str | None = None,
+    bump_generation: bool = True,
+    chunk_claim: LichessChunkClaim | None = None,
+    record_sequence: int | None = None,
+    source_record_sha256: str | None = None,
+) -> tuple[bool, int]:
+    if record_sequence is not None and chunk_claim is None:
+        raise ValueError("record_sequence requires a Lichess chunk claim")
+    if source_record_sha256 is not None:
+        if chunk_claim is None:
+            raise ValueError("source_record_sha256 requires a Lichess chunk claim")
+        if (
+            not isinstance(source_record_sha256, str)
+            or len(source_record_sha256) != 64
+            or any(
+                character not in "0123456789abcdef"
+                for character in source_record_sha256
+            )
+        ):
+            raise ValueError("source_record_sha256 must be a lowercase SHA-256 digest")
+    record_fingerprint = source_record_sha256 or prepared.source_record_sha256
     if prepared.outcome == "invalid":
         if chunk_claim is not None:
             repository.record_invalid_lichess_game(
                 chunk_claim,
                 sequence=record_sequence,
-                source_record_sha256=prepared.source_record_sha256,
+                source_record_sha256=record_fingerprint,
             )
         return False, 0
     if prepared.outcome == "filtered":
@@ -240,7 +286,7 @@ def store_pgn_text(
             repository.record_filtered_lichess_game(
                 chunk_claim,
                 sequence=record_sequence,
-                source_record_sha256=prepared.source_record_sha256,
+                source_record_sha256=record_fingerprint,
             )
         return False, 0
 
@@ -271,14 +317,12 @@ def store_pgn_text(
         bump_generation=bump_generation,
         chunk_claim=chunk_claim,
         record_sequence=record_sequence if chunk_claim is not None else None,
-        source_record_sha256=(
-            prepared.source_record_sha256 if chunk_claim is not None else None
-        ),
+        source_record_sha256=record_fingerprint if chunk_claim is not None else None,
     )
     return (game_id is not None), added
 
 
-def _prepare_pgn(
+def prepare_pgn_text(
     pgn_text: str,
     *,
     extra_headers: dict[str, str] | None = None,
@@ -320,6 +364,9 @@ def _prepare_pgn(
         initial_fen=parsed.initial_fen,
         positions=positions,
     )
+
+
+_prepare_pgn = prepare_pgn_text
 
 
 def store_atomic_game(
