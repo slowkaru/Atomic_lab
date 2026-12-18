@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import inspect
+import json
+import logging
 import os
 import sys
+import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QSize, QTimer, Qt
+from PySide6.QtCore import QPoint, QSize, QThreadPool, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPen, QPixmap, QPolygon
 from PySide6.QtWidgets import (
     QApplication,
@@ -37,8 +42,29 @@ from atomic_lab.gui.theme import load_application_fonts
 from atomic_lab.gui.themes import AppearanceSettings, build_stylesheet, load_appearance
 from atomic_lab.gui.training_page import TrainingPage
 from atomic_lab.gui.welcome_dialog import WelcomeDialog, ensure_profile_setup, register_launch
-from atomic_lab.storage.database import Database
+from atomic_lab.gui.workers import CallbackRelay, Worker
+from atomic_lab.storage.database import (
+    MIGRATION_UPGRADE_ENABLED,
+    SCHEMA_VERSION,
+    Database,
+    SharedReadersBusy,
+    peek_database_state,
+    requires_protected_upgrade,
+    validate_expected_database_path,
+)
 from atomic_lab.storage.repositories import SettingsRepository
+from atomic_lab.storage.self_test import run_storage_self_test
+
+
+LOGGER = logging.getLogger(__name__)
+
+# Phase 10K.4: application shutdown uses a shorter, bounded database-close
+# timeout than the default drain, and retries on a single-shot timer while any
+# reader/independent connection has not yet released its lease.  The application
+# never accepts the final close event, and never exits, with the database open.
+SHUTDOWN_DB_CLOSE_TIMEOUT = 0.5
+SHUTDOWN_DB_CLOSE_RETRY_MS = 500
+
 
 
 def _navigation_icon(name: str) -> QIcon:
@@ -123,6 +149,32 @@ class MainWindow(QMainWindow):
         # Greeting history is keyed off how many times the app has launched, so
         # navigating between tabs never re-triggers "Welcome back".
         self._returning = not register_launch(database)
+        # Explorer coverage reconciliation runs on a dedicated worker, never on
+        # the GUI thread, and only once the window is on screen (see
+        # ``start_background_maintenance``).
+        self._maintenance_started = False
+        # Phase 10K.2: central shutdown gate.
+        # ``_shutting_down`` is set before any worker or callback may check it;
+        # ``_shutdown_pending`` is True while we are waiting for the async drain
+        # to complete so that a second close request does not start a duplicate
+        # sequence.
+        self._shutting_down = False
+        self._shutdown_pending = False
+        # Phase 10K.4: ``_shutdown_finalized`` is set only once the database has
+        # closed successfully, immediately before the window is allowed to
+        # close; it is what makes the re-entrant closeEvent accept the event.
+        self._shutdown_finalized = False
+        # Guards against scheduling more than one database-close retry at a time.
+        self._db_close_retry_scheduled = False
+        # Timer used to poll the async drain during shutdown without blocking
+        # the GUI event loop.  Created once; started only during shutdown.
+        self._shutdown_poll_timer = QTimer(self)
+        self._shutdown_poll_timer.setInterval(100)
+        self._shutdown_poll_timer.timeout.connect(self._poll_shutdown_drain)
+        # Optional performance instrumentation (set by main() if enabled)
+        self._perf_collector = None
+        self._reconciliation_cancel: threading.Event | None = None
+        self._reconciliation_pool: QThreadPool | None = None
         self.credentials = CredentialStore()
         self.setWindowTitle("Atomic Lab")
         self.setWindowFlags(
@@ -151,6 +203,7 @@ class MainWindow(QMainWindow):
 
         self.sidebar = QWidget()
         self.sidebar.setObjectName("AppSidebar")
+        self._sidebar_layout = None
         self.sidebar.setStyleSheet(
             """
             QWidget#AppSidebar { background:#11141f; border-right:1px solid #2b3040; }
@@ -159,19 +212,20 @@ class MainWindow(QMainWindow):
             }
             QListWidget#MainNavigation::item {
                 color:#c0c6d6; border:1px solid transparent; border-radius:9px;
-                min-height:34px; padding:5px 8px; margin:2px 0;
+                min-height:38px; padding:6px 9px; margin:3px 0;
             }
-            QListWidget#MainNavigation::item:hover { background:#202536; color:white; }
+            QListWidget#MainNavigation::item:hover { background:#202536; color:white; border-color:#2d3449; }
             QListWidget#MainNavigation::item:selected {
-                background:#2b2435; color:white; border-left:3px solid #d94f70;
+                background:#302438; color:white; border-left:4px solid #d94f70;
             }
             """
         )
-        self.sidebar.setFixedWidth(212)
+        self.sidebar.setFixedWidth(228)
         self._sidebar_collapsed = False
         sidebar_layout = QVBoxLayout(self.sidebar)
-        sidebar_layout.setContentsMargins(12, 10, 12, 10)
-        sidebar_layout.setSpacing(9)
+        self._sidebar_layout = sidebar_layout
+        sidebar_layout.setContentsMargins(13, 10, 13, 10)
+        sidebar_layout.setSpacing(10)
 
         sidebar_header = QHBoxLayout()
         sidebar_header.setContentsMargins(0, 0, 0, 0)
@@ -186,15 +240,15 @@ class MainWindow(QMainWindow):
         self.sidebar_brand_block = QWidget()
         brand_layout = QVBoxLayout(self.sidebar_brand_block)
         brand_layout.setContentsMargins(0, 0, 0, 6)
-        brand_layout.setSpacing(3)
+        brand_layout.setSpacing(4)
         self.sidebar_logo = AtomMark(self.sidebar_brand_block)
-        self.sidebar_logo.setFixedSize(78, 78)
+        self.sidebar_logo.setFixedSize(86, 86)
         self.sidebar_brand = QLabel("Atomic Lab")
         self.sidebar_brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.sidebar_brand.setStyleSheet("font-size:19px; font-weight:750; color:#f3f4fa;")
+        self.sidebar_brand.setStyleSheet("font-size:20px; font-weight:750; color:#f3f4fa;")
         self.sidebar_subtitle = QLabel("Your Atomic Chess Workshop")
         self.sidebar_subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.sidebar_subtitle.setStyleSheet("font-size:10px; color:#a3abc0;")
+        self.sidebar_subtitle.setStyleSheet("font-size:10.5px; color:#a3abc0;")
         brand_layout.addWidget(self.sidebar_logo, 0, Qt.AlignmentFlag.AlignHCenter)
         brand_layout.addWidget(self.sidebar_brand)
         brand_layout.addWidget(self.sidebar_subtitle)
@@ -214,10 +268,12 @@ class MainWindow(QMainWindow):
             ("Statistics", "statistics"),
             ("Settings", "settings"),
         )
-        self.navigation.setIconSize(QSize(20, 20))
+        self.navigation.setIconSize(QSize(22, 22))
+        self._navigation_labels = tuple(text for text, _icon_name in navigation_items)
         for text, icon_name in navigation_items:
             item = QListWidgetItem(_navigation_icon(icon_name), text)
             item.setToolTip(text)
+            item.setData(Qt.ItemDataRole.AccessibleTextRole, text)
             self.navigation.addItem(item)
         self.developer_contacts = DeveloperContactsWidget(self.sidebar)
         sidebar_layout.addWidget(self.navigation, 1)
@@ -227,12 +283,15 @@ class MainWindow(QMainWindow):
 
         self.home_page = HomeDashboardPage(database, returning=self._returning)
         self.analysis_page = AnalysisPage(database, engine_path, self.credentials)
-        self.review_page = ReviewPage(database, engine_path, self.credentials)
-        self.import_page = ImportPage(database, engine_path)
-        self.explore_page = ExplorePage()
-        self.database_page = DatabasePage(database)
+        # Heavy pages build their widgets eagerly but defer their first database
+        # load until the page is actually shown, so a million-game corpus never
+        # delays application startup.
+        self.review_page = ReviewPage(database, engine_path, self.credentials, defer_initial_load=True)
+        self.import_page = ImportPage(database, engine_path, defer_initial_load=True)
+        self.explore_page = ExplorePage(database, engine_path, defer_initial_load=True)
+        self.database_page = DatabasePage(database, defer_initial_load=True)
         self.training_page = TrainingPage(database, engine_path)
-        self.statistics_page = StatisticsPage(database)
+        self.statistics_page = StatisticsPage(database, defer_initial_load=True)
         self.settings_page = SettingsPage(database, self.credentials)
         self.navigation_rows = {
             "home": 0,
@@ -283,9 +342,19 @@ class MainWindow(QMainWindow):
         self.settings_page.settings_saved.connect(self.analysis_page.reload_ai_settings)
         self.settings_page.settings_saved.connect(self.review_page.reload_ai_settings)
         self.settings_page.settings_saved.connect(self.database_page.refresh)
+        # A restored database reopens the shared connection with different
+        # contents, so every page that caches data is refreshed.
+        self.settings_page.database_restored.connect(self._on_database_restored)
         self.database_page.accounts_updated.connect(self.settings_page.reload_accounts)
+        self.database_page.accounts_updated.connect(self.home_page.invalidate_data)
         self.database_page.database_cleared.connect(self._on_database_cleared)
+        self.database_page.database_updated.connect(self._on_database_updated)
         self.import_page.quizzes_created.connect(self._on_quizzes_created)
+        self.import_page.import_completed.connect(self.explore_page.refresh)
+        self.import_page.import_completed.connect(
+            self.training_page.invalidate_player_suggestions
+        )
+        self.import_page.import_completed.connect(self.home_page.invalidate_data)
         self.import_page.open_game_in_analysis.connect(self._on_open_game_in_analysis)
         self.import_page.open_game_in_review.connect(self._on_open_game_in_review)
         self.review_page.review_completed.connect(self._on_review_completed)
@@ -295,9 +364,16 @@ class MainWindow(QMainWindow):
         self.training_page.open_source_game_in_analysis.connect(
             self._on_open_training_source_game_in_analysis
         )
+        self.training_page.quiz_attempt_recorded.connect(
+            self.home_page.invalidate_data
+        )
+        self.explore_page.open_source_game_in_analysis.connect(
+            self._on_open_explorer_position_in_analysis
+        )
         self.training_page.open_in_review.connect(self._on_open_training_position_in_review)
         self.statusBar().showMessage("●  Ready")
-        self.statusBar().addPermanentWidget(QLabel("Atomic Lab v0.1.0"))
+        self.home_page.refresh_failed.connect(self.statusBar().showMessage)
+        self.statusBar().addPermanentWidget(QLabel("Atomic Lab v1.0.0"))
         self.statusBar().addPermanentWidget(QLabel("Atomic Chess  ·  Offline Mode"))
 
         if engine_path is None:
@@ -316,6 +392,94 @@ class MainWindow(QMainWindow):
         if name:
             self.home_page.set_greeting(name, returning=self._returning)
             self.settings_page.reload_profile()
+
+    def start_background_maintenance(self) -> None:
+        """Reconcile Explorer coverage on a worker, off the startup path.
+
+        Called once the window is on screen (see :func:`main`) so a database that
+        still owes the pre-v10 coverage pass is reconciled by a dedicated worker
+        on its own connection instead of blocking startup. The pass is durable and
+        resumable -- the worker commits bounded atomic batches, so an
+        interruption, cancellation or restart resumes from the last committed
+        checkpoint. Idempotent: a second call does nothing, and a database with
+        nothing to reconcile never starts a worker at all.
+        """
+        if self._maintenance_started or self._shutting_down:
+            return
+        self._maintenance_started = True
+        if not self.database.coverage_reconciliation_needed():
+            return
+        self._reconciliation_cancel = threading.Event()
+        self._reconciliation_pool = QThreadPool(self)
+        self._reconciliation_pool.setMaxThreadCount(1)
+        self._launch_reconciliation()
+    def _launch_reconciliation(self) -> None:
+        cancel = self._reconciliation_cancel
+        pool = self._reconciliation_pool
+        if cancel is None or pool is None:
+            return
+        # Phase 10K.2: never start a new maintenance worker once shutdown begins.
+        if self._shutting_down:
+            return
+
+        def reconcile() -> bool:
+            # ``write_connection`` opens a worker-owned handle inside this
+            # QRunnable's thread, so the reconciliation never touches the shared
+            # GUI-thread connection.
+            with self.database.write_connection() as connection:
+                return self.database.drive_coverage_reconciliation(
+                    connection, cancel_event=cancel
+                )
+
+        worker = Worker(reconcile)
+        relay = CallbackRelay(
+            self._on_reconciliation_done, self._on_reconciliation_failed, self
+        )
+        worker.signals.result.connect(relay.deliver_result)
+        worker.signals.error.connect(relay.deliver_error)
+        pool.start(worker)
+
+    @Slot(object)
+    def _on_reconciliation_done(self, completed: object) -> None:
+        self._reconciliation_cancel = None
+        self._reconciliation_pool = None
+
+    @Slot(str)
+    def _on_reconciliation_failed(self, message: str) -> None:
+        # The worker hands back a diagnostic string; keep it in the log and tell
+        # the user in plain terms that the pass will resume, without showing a
+        # raw error.
+        LOGGER.error("Explorer coverage reconciliation did not finish: %s", message)
+        self._reconciliation_cancel = None
+        self._reconciliation_pool = None
+        # Phase 10K.2: suppress follow-up messages if shutdown already started.
+        if self._shutting_down:
+            return
+        self.statusBar().showMessage(
+            "Explorer data preparation could not finish; it will resume "
+            "automatically next time.",
+            10000,
+        )
+
+    def _stop_background_maintenance(self) -> None:
+        """Cancel the maintenance worker cooperatively.
+
+        Sets the cancel event so :meth:`Database.drive_coverage_reconciliation`
+        stops before its next batch.  The pool is cleared (queued but not yet
+        started workers are dropped) but we do *not* call ``waitForDone`` here:
+        doing so on the GUI thread blocks the event loop.  The shutdown drain
+        timer (``_poll_shutdown_drain``) confirms the pool is idle before the
+        database is closed.
+        """
+        if self._reconciliation_cancel is not None:
+            self._reconciliation_cancel.set()
+        pool = self._reconciliation_pool
+        if pool is not None:
+            pool.clear()
+        # ``_reconciliation_cancel`` / ``_reconciliation_pool`` are cleared by
+        # ``_on_reconciliation_done`` / ``_on_reconciliation_failed`` once the
+        # worker delivers its result signal.  During shutdown the drain timer
+        # checks ``activeThreadCount()`` before proceeding.
 
     def apply_appearance(self, appearance: AppearanceSettings) -> None:
         self.appearance = appearance
@@ -360,23 +524,63 @@ class MainWindow(QMainWindow):
 
     def _on_page_changed(self, index: int) -> None:
         page = self.page_stack.widget(index)
+        self._apply_explorer_navigation_style(page is self.explore_page)
         if page is self.home_page:
             self.home_page.refresh_data()
         elif page is self.review_page:
-            self.review_page.refresh_saved_games()
+            # Load once on first visit; the page keeps its widgets alive and
+            # refreshes itself after a completed review.
+            self.review_page.ensure_saved_games_loaded()
         elif page is self.database_page:
-            self.database_page.refresh()
+            self.database_page.ensure_loaded()
+        elif page is self.import_page:
+            self.import_page.ensure_loaded()
         elif page is self.training_page:
             self.training_page.refresh_quizzes()
         elif page is self.statistics_page:
-            self.statistics_page.refresh()
+            # Aggregations run off the Qt main thread so switching tabs never blocks.
+            self.statistics_page.refresh_async()
+        elif page is self.explore_page:
+            # First visit starts Explorer's corpus load asynchronously; later
+            # visits reuse the already-loaded results instead of re-querying.
+            self.explore_page.ensure_loaded()
+
+    def _apply_explorer_navigation_style(self, active: bool) -> None:
+        if active:
+            self.sidebar.setFixedWidth(82)
+            self.sidebar_brand_block.hide()
+            self.developer_contacts.set_collapsed(True)
+            self.developer_contacts.show()
+            self.sidebar_toggle_button.hide()
+            self._sidebar_layout.setContentsMargins(5, 8, 5, 8)
+            self._sidebar_layout.setSpacing(5)
+            self.navigation.setStyleSheet(
+                "QListWidget#MainNavigation::item:selected { "
+                "background:#302747; color:#f3f4fa; "
+                "border-left:4px solid #A78BFA; }"
+            )
+        else:
+            self.sidebar.setFixedWidth(56 if self._sidebar_collapsed else 228)
+            self.sidebar_brand_block.setVisible(not self._sidebar_collapsed)
+            self.developer_contacts.set_collapsed(self._sidebar_collapsed)
+            self.developer_contacts.setVisible(not self._sidebar_collapsed)
+            self.sidebar_toggle_button.show()
+            self._sidebar_layout.setContentsMargins(13, 10, 13, 10)
+            self._sidebar_layout.setSpacing(10)
+            self.navigation.setStyleSheet("")
+        for index, label in enumerate(self._navigation_labels):
+            item = self.navigation.item(index)
+            if item is not None:
+                item.setText("" if active else label)
+                item.setToolTip(label)
+                item.setData(Qt.ItemDataRole.AccessibleTextRole, label)
 
     def _on_quizzes_created(self, username: str, _count: int) -> None:
         self.training_page.refresh_quizzes(username)
         self.database_page.refresh()
         self.statistics_page.refresh()
         self.review_page.refresh_saved_games()
-        self.home_page.refresh_data()
+        self.home_page.invalidate_data()
 
     def _navigate(self, destination: str) -> None:
         row = self.navigation_rows.get(destination)
@@ -394,7 +598,7 @@ class MainWindow(QMainWindow):
 
     def _toggle_sidebar(self) -> None:
         self._sidebar_collapsed = not self._sidebar_collapsed
-        self.sidebar.setFixedWidth(56 if self._sidebar_collapsed else 212)
+        self.sidebar.setFixedWidth(56 if self._sidebar_collapsed else 228)
         self.sidebar_brand_block.setVisible(not self._sidebar_collapsed)
         self.sidebar_toggle_button.setText("»" if self._sidebar_collapsed else "«")
         self.developer_contacts.set_collapsed(self._sidebar_collapsed)
@@ -412,16 +616,62 @@ class MainWindow(QMainWindow):
     def _on_review_completed(self, _game_id: int) -> None:
         self.database_page.refresh()
         self.statistics_page.refresh()
+        self.training_page.invalidate_player_suggestions()
         self.training_page.refresh_quizzes()
         self.import_page._refresh_games_table()
-        self.home_page.refresh_data()
+        self.home_page.invalidate_data()
 
     def _on_database_cleared(self) -> None:
         self.import_page._refresh()
         self.review_page.refresh_saved_games()
+        self.explore_page.refresh()
+        self.training_page.invalidate_player_suggestions()
         self.training_page.refresh_quizzes()
         self.statistics_page.refresh()
-        self.home_page.refresh_data()
+        self.home_page.invalidate_data()
+
+    def _on_database_restored(self) -> None:
+        """Refresh pages after a backup was restored over the open database.
+
+        The shared connection was closed and reopened against the restored file,
+        so every page that cached rows must reload rather than trust its old
+        view. This mirrors the post-clear refresh, plus the Explorer page whose
+        corpus is replaced by the restored snapshot.
+        """
+        self.database_page.refresh()
+        self.import_page._refresh()
+        self.review_page.refresh_saved_games()
+        self.explore_page.refresh()
+        self.training_page.invalidate_player_suggestions()
+        self.training_page.refresh_quizzes()
+        self.statistics_page.refresh()
+        self.home_page.invalidate_data()
+        self.statusBar().showMessage("Database restored from backup.", 10000)
+
+    def announce_interrupted_maintenance(self) -> None:
+        """Tell the user, non-intrusively, when a prior run was interrupted.
+
+        Read from the durable maintenance state before any worker touches the
+        database, so a run interrupted mid-build/mid-verify (a crashed or killed
+        process) is surfaced as a recoverable notice rather than silently
+        resumed. The state is rewound and the work redone the next time index
+        maintenance runs, so nothing is claimed as done prematurely.
+        """
+        state = self.database.migration_state()
+        if state in ("coverage_running", "index_building", "index_verifying", "publish_pending"):
+            self.statusBar().showMessage(
+                "A previous database maintenance run was interrupted. Your data "
+                "is safe; open Settings → Storage to resume it.",
+                15000,
+            )
+
+    def _on_database_updated(self) -> None:
+        """Refresh dependent pages after an in-place edit/delete of the database."""
+        self.review_page.refresh_saved_games()
+        self.training_page.invalidate_player_suggestions()
+        self.training_page.refresh_quizzes()
+        self.statistics_page.refresh()
+        self.home_page.invalidate_data()
 
     def _on_practice_requested(self, quiz) -> None:
         self.training_page.load_quiz(quiz)
@@ -435,6 +685,20 @@ class MainWindow(QMainWindow):
         """Open a quiz's complete source game in Analysis, positioned at the quiz move."""
         try:
             self.analysis_page.load_pgn(pgn_text, navigate_to_ply=ply)
+            if orientation is not None:
+                self.analysis_page.board_widget.set_orientation(orientation)
+            self._navigate("analysis")
+        except Exception as exc:
+            QMessageBox.warning(self, "Could not open source game", str(exc))
+
+    def _on_open_explorer_position_in_analysis(
+        self, pgn_text: str, position_ply: int, orientation
+    ) -> None:
+        """Open an Explorer match at the exact position occurrence in its game."""
+        try:
+            self.analysis_page.load_pgn(
+                pgn_text, navigate_to_position=position_ply
+            )
             if orientation is not None:
                 self.analysis_page.board_widget.set_orientation(orientation)
             self._navigate("analysis")
@@ -477,19 +741,216 @@ class MainWindow(QMainWindow):
             if box.clickedButton() is open_analysis:
                 self._on_open_game_in_analysis(pgn_text, headers)
 
-    def closeEvent(self, event) -> None:
-        if self.import_page.is_running() or self.training_page.is_generating():
-            self.import_page.cancel()
-            self.training_page.cancel()
-            self.statusBar().showMessage("Cancelling background work before exit…", 3000)
-            QTimer.singleShot(150, self.close)
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        # Phase 10K.4: once the database has closed the shutdown is finalized and
+        # the re-entrant close (raised by ``_complete_shutdown``) is accepted.
+        if self._shutdown_finalized:
+            event.accept()
+            return
+        # Phase 10K.2/10K.4: a close request while the async drain is already
+        # running is a duplicate and must be ignored outright -- it must never
+        # clear the pending state or restart the drain sequence.
+        if self._shutdown_pending:
             event.ignore()
             return
+
+        # Raise the central gate: from this point no new worker may be launched
+        # by any page, and no completion callback may schedule follow-up work.
+        self._shutting_down = True
+        self._shutdown_pending = True
+
+        # Request cooperative cancellation on every running worker.
+        self.import_page.notify_shutdown()
+        self.training_page.notify_shutdown()
+        self.settings_page.notify_shutdown()
+        self._stop_background_maintenance()
+        self.explore_page.notify_shutdown()
+        self.review_page.notify_shutdown()
+        self.analysis_page.notify_shutdown()
+
+        self.statusBar().showMessage("Finishing background work before exit…", 0)
+        # Kick off the asynchronous drain loop; event loop stays responsive.
+        self._shutdown_poll_timer.start()
+        event.ignore()
+
+    def _workers_active(self) -> bool:
+        """Return True if any worker pool still has running threads."""
+        reconciliation_pool = self._reconciliation_pool
+        if reconciliation_pool is not None and reconciliation_pool.activeThreadCount() > 0:
+            return True
+        if self.import_page.is_running():
+            return True
+        if self.training_page.is_generating():
+            return True
+        if self.settings_page.is_storage_busy():
+            return True
+        if self.explore_page.is_running():
+            return True
+        if self.review_page.is_running():
+            return True
+        if self.analysis_page.is_running():
+            return True
+        return False
+
+    def _poll_shutdown_drain(self) -> None:
+        """Called by the shutdown poll timer every 100 ms.
+
+        Waits for all workers to become idle, then finalizes the pages and
+        attempts database closure.  The window is only allowed to close once the
+        database has really closed; ``SharedReadersBusy`` and unexpected close
+        failures keep the shutdown pending and schedule another attempt.
+        """
+        if self._workers_active():
+            # Still draining; keep polling.
+            return
+
+        # All workers finished.  Stop the timer and do the synchronous teardown.
+        self._shutdown_poll_timer.stop()
+
+        # Finalize pages (closes engine services, etc.) without blocking on pools.
         self.analysis_page.close()
         self.review_page.close()
         self.import_page.close()
+        self.explore_page.close()
         self.training_page.close()
-        super().closeEvent(event)
+
+        self._finalize_database_and_close()
+
+    def _finalize_database_and_close(self) -> None:
+        """First shutdown attempt: the drain finished, so run the close sequence.
+
+        Phase 10K.4, Part E: retry any independent connection whose physical
+        close previously failed *before* the shared connection is closed.  The
+        helper never blocks, never forces a reader count to change and is safe on
+        the GUI thread; a failed retry or an unresolved connection simply leaves
+        shutdown pending.
+
+        Phase 10K.4, Part B: the shutdown stays pending until the database has
+        really closed.  A transient ``SharedReadersBusy`` schedules another
+        attempt, and an unexpected exception logs the full traceback, keeps
+        shutdown pending, reports a non-modal status message and offers the same
+        controlled retry path -- the application never silently exits with the
+        database still open.
+
+        Phase 10K.4R: this and every retry (:meth:`_retry_database_close`) share
+        the single :meth:`_attempt_database_close` sequence, so the initial
+        attempt and each retry always repeat the unresolved-connection cleanup
+        before attempting the shared close.
+        """
+        self._attempt_database_close()
+
+    def _attempt_database_close(self) -> None:
+        """One complete shutdown close attempt, shared by the initial drain and
+        every retry.
+
+        The sequence is identical on the first attempt and on each retry:
+
+        1. Retry cleanup of already-registered failed independent connections
+           (:meth:`Database.cleanup_unresolved_connections`).
+        2. If any connection is *still* unresolved, do not touch the shared
+           connection at all; keep shutdown pending and schedule another retry.
+        3. Otherwise attempt the bounded shared ``Database.close``.
+        4. ``SharedReadersBusy`` or an unexpected exception also keeps shutdown
+           pending and schedules another retry.
+        5. Only a successful close lets :meth:`_complete_shutdown` run.
+
+        Reader counts are never decremented artificially and no unresolved handle
+        is ever force-closed: cleanup drops a handle only once its physical close
+        has really succeeded, so the application can never report a completed
+        shutdown while an independent connection remains open.
+        """
+        try:
+            unresolved = self.database.cleanup_unresolved_connections()
+        except Exception as exc:  # noqa: BLE001 - keep shutdown pending
+            LOGGER.exception("Failed to clean up unresolved database connections")
+            self._report_database_close_failure(exc)
+            self._schedule_database_close_retry()
+            return
+
+        if unresolved:
+            # A registered independent connection is still physically open.  Its
+            # reader lease keeps the shared close from succeeding, so do not even
+            # attempt it and never report a completed shutdown.
+            LOGGER.warning(
+                "Database shutdown: %s unresolved connection(s) remain; "
+                "scheduling another cleanup and close attempt", unresolved)
+            self._schedule_database_close_retry()
+            return
+
+        try:
+            self._close_database_once()
+        except SharedReadersBusy as exc:
+            LOGGER.warning(
+                "Database readers still active at shutdown; scheduling another "
+                "close attempt: %s", exc)
+            self._schedule_database_close_retry()
+            return
+        except Exception as exc:  # noqa: BLE001 - keep shutdown pending
+            LOGGER.exception("Unexpected failure while closing the database at shutdown")
+            self._report_database_close_failure(exc)
+            self._schedule_database_close_retry()
+            return
+
+        # Database closed successfully: allow the window to actually close now.
+        self._complete_shutdown()
+
+    def _close_database_once(self) -> None:
+        """Attempt one database close, using the shorter shutdown timeout.
+
+        The timeout is only passed when the database implementation accepts it,
+        so a database (or a test double) exposing the legacy zero-argument
+        ``close()`` keeps working unchanged.
+        """
+        close = self.database.close
+        try:
+            parameters = inspect.signature(close).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        if "timeout" in parameters:
+            close(timeout=SHUTDOWN_DB_CLOSE_TIMEOUT)
+        else:
+            close()
+
+    def _schedule_database_close_retry(self) -> None:
+        """Schedule one more close attempt without ever duplicating the timer."""
+        if self._db_close_retry_scheduled:
+            return
+        self._db_close_retry_scheduled = True
+        QTimer.singleShot(SHUTDOWN_DB_CLOSE_RETRY_MS, self._retry_database_close)
+
+    def _retry_database_close(self) -> None:
+        """Single-shot timer callback: repeat the full shutdown close attempt.
+
+        Phase 10K.4R: every retry re-runs the unresolved-connection cleanup via
+        :meth:`_attempt_database_close`, so a handle that failed to close on the
+        first attempt (and on earlier retries) is retried until it really closes.
+        Only one attempt runs at a time; the retry is re-armed only after this
+        attempt fails to complete the shutdown.
+        """
+        self._db_close_retry_scheduled = False
+        if self._shutdown_finalized:
+            return
+        self._attempt_database_close()
+
+    def _report_database_close_failure(self, exc: Exception) -> None:
+        """Report a non-modal status message for an unexpected close failure."""
+        self.statusBar().showMessage(
+            "The database could not be closed cleanly yet "
+            f"({type(exc).__name__}); retrying before exit…", 0)
+
+    def _complete_shutdown(self) -> None:
+        """Finalize shutdown after the database has closed successfully."""
+        if self._shutdown_finalized:
+            return
+        # Mark the shutdown finalized *before* asking Qt to close: the resulting
+        # re-entrant closeEvent must accept the event instead of starting the
+        # whole drain sequence over again.  Pending state is cleared only here,
+        # after a successful close -- never on a failed attempt.
+        self._shutdown_finalized = True
+        self._db_close_retry_scheduled = False
+        self._shutdown_pending = False
+        # Let Qt close the window normally now.
+        self.close()
 
 
 def database_path() -> Path:
@@ -497,26 +958,266 @@ def database_path() -> Path:
     return base / "AtomicLab" / "atomic-lab.db"
 
 
+def _write_measurement_startup_marker(stage: str, path: Path) -> None:
+    marker_root = os.environ.get("ATOMIC_LAB_STARTUP_MARKER_ROOT")
+    if not marker_root:
+        return
+    run_id = os.environ.get("ATOMIC_LAB_MEASUREMENT_RUN_ID")
+    if not run_id:
+        raise RuntimeError(
+            "ATOMIC_LAB_MEASUREMENT_RUN_ID is required when startup markers are enabled"
+        )
+    marker_names = {
+        "database_path_validated": "database_path_validated.json",
+        "database_preflight_complete": "database_preflight_complete.json",
+        "database_initialized": "database_initialized.json",
+    }
+    try:
+        filename = marker_names[stage]
+    except KeyError as exc:
+        raise ValueError(f"Unknown startup initialization stage: {stage}") from exc
+    marker = {
+        "process_id": os.getpid(),
+        "run_id": run_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "resolved_database_path": str(path.resolve()),
+        "initialization_stage": stage,
+    }
+    marker_path = Path(marker_root) / filename
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    with marker_path.open("x", encoding="utf-8") as marker_file:
+        json.dump(marker, marker_file, sort_keys=True)
+        marker_file.write("\n")
+        marker_file.flush()
+        os.fsync(marker_file.fileno())
+
+
+def _self_test_report_path(argv: list[str]) -> str | None:
+    """Return the report path when ``--self-test`` was requested, else ``None``.
+
+    ``--self-test`` runs the packaged storage self-test with no report file;
+    ``--self-test=PATH`` also writes a JSON report there. Any other argument -
+    including none - leaves the application on its normal startup path.
+    """
+    for argument in argv:
+        if argument == "--self-test":
+            return ""
+        if argument.startswith("--self-test="):
+            return argument.split("=", 1)[1]
+    return None
+
+
+def _close_database_safely(database: Database) -> None:
+    """Close the shared database at shutdown, tolerating a reader-drain timeout.
+
+    Phase 10K.2: :meth:`Database.close` raises :class:`SharedReadersBusy` when
+    readers have not drained within its bounded wait.  At process exit there is
+    nobody left to retry -- the OS reclaims the handle -- so a deferred drain is
+    logged rather than propagated.  Calling close on an already-closed connection
+    is also handled gracefully.
+    """
+    try:
+        database.close()
+    except SharedReadersBusy as exc:
+        LOGGER.error(
+            "Database could not be closed cleanly at shutdown (a shared reader was "
+            "still active); leaving the connection intact for the OS to reclaim: %s",
+            exc,
+        )
+    except Exception:
+        # Ignore double-close or other post-shutdown errors.
+        pass
+
+
 def main() -> int:
+    # The packaged storage self-test short-circuits before Qt starts, so the
+    # frozen build can be verified headlessly (see ``storage/self_test.py``).
+    self_test_report = _self_test_report_path(sys.argv)
+    if self_test_report is not None:
+        return run_storage_self_test(self_test_report or None)
     app = QApplication(sys.argv)
     _icon_path = Path(__file__).resolve().parent / 'assets' / 'icon' / 'atomic-lab.ico'
     if hasattr(app, 'setWindowIcon'):
         app.setWindowIcon(QIcon(str(_icon_path)))
     load_application_fonts()
     app.setStyle("Fusion")
-    database = Database(database_path())
+    path = database_path()
+    try:
+        validate_expected_database_path(path)
+    except ValueError as exc:
+        QMessageBox.critical(None, "Atomic Lab database error", str(exc))
+        return 1
+    try:
+        _write_measurement_startup_marker("database_path_validated", path)
+    except (OSError, RuntimeError, ValueError) as exc:
+        LOGGER.exception("Could not publish database path validation marker")
+        QMessageBox.critical(None, "Atomic Lab startup error", str(exc))
+        return 1
+    # Read-only preflight: never open a writable handle (or enable WAL) for a
+    # database this build cannot safely migrate.
+    state = peek_database_state(path)
+    if state.readable and state.version is not None and state.version > SCHEMA_VERSION:
+        QMessageBox.critical(
+            None,
+            "Atomic Lab database error",
+            f"The database schema ({state.version}) is newer than this version of "
+            f"Atomic Lab supports ({SCHEMA_VERSION}). Please update Atomic Lab.",
+        )
+        return 1
+    if requires_protected_upgrade(state) and not MIGRATION_UPGRADE_ENABLED:
+        QMessageBox.critical(
+            None,
+            "Atomic Lab database error",
+            "This database needs an upgrade that is not yet enabled in this build. "
+            "Your data has not been modified.",
+        )
+        return 1
+    try:
+        _write_measurement_startup_marker("database_preflight_complete", path)
+    except (OSError, RuntimeError, ValueError) as exc:
+        LOGGER.exception("Could not publish database preflight marker")
+        QMessageBox.critical(None, "Atomic Lab startup error", str(exc))
+        return 1
+    database = Database(path)
     try:
         database.migrate()
+        # Essential schema compatibility must be verified before normal startup;
+        # Explorer index maintenance is tracked separately and never blocks this.
+        if not database.schema_compatibility_ready():
+            raise RuntimeError(
+                "Database schema or migration metadata is not ready for startup."
+            )
+        _write_measurement_startup_marker("database_initialized", path)
+        opened_marker = os.environ.get("ATOMIC_LAB_DB_OPENED_MARKER")
+        if opened_marker:
+            marker_path = Path(opened_marker)
+            with marker_path.open("x", encoding="utf-8") as marker_file:
+                marker = {
+                    "process_id": os.getpid(),
+                    "run_id": os.environ.get("ATOMIC_LAB_MEASUREMENT_RUN_ID"),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "resolved_database_path": str(database.path.resolve()),
+                    "initialization_stage": "database_initialized",
+                }
+                json.dump(marker, marker_file, sort_keys=True)
+                marker_file.write("\n")
+                marker_file.flush()
+                os.fsync(marker_file.fileno())
     except Exception as exc:
         QMessageBox.critical(None, "Atomic Lab database error", str(exc))
-        database.close()
+        _close_database_safely(database)
         return 1
+
+    # Check if performance instrumentation is enabled
+    enable_perf = os.environ.get("ATOMIC_LAB_PERF") == "1"
+    perf_collector = None
+    if enable_perf:
+        from atomic_lab.gui.perf_instrument import PerformanceCollector
+        perf_collector = PerformanceCollector()
+
     window = MainWindow(database, find_engine(), first_run=True)
     if hasattr(window, 'setWindowIcon'):
         window.setWindowIcon(app.windowIcon())
+
+    # Inject instrumentation if enabled
+    if enable_perf and perf_collector is not None:
+        window._perf_collector = perf_collector
+        perf_collector.activate()
+
+        # Inject independent paint trackers for each board widget
+        window.analysis_page.board_widget._perf_paint_tracker = perf_collector.paint_registry.get_tracker("analysis_board")
+        window.review_page.board._perf_paint_tracker = perf_collector.paint_registry.get_tracker("review_board")
+        window.training_page.board._perf_paint_tracker = perf_collector.paint_registry.get_tracker("training_board")
+
+        # Inject operation timer into pages
+        window.analysis_page._perf_operation_timer = perf_collector.operation_timer
+        window.explore_page._perf_operation_timer = perf_collector.operation_timer
+        window.training_page._perf_operation_timer = perf_collector.operation_timer
+
     window.show()
+    # Surface an interrupted prior maintenance run before any worker rewinds it,
+    # so the user is told their data is safe and the work will resume.
+    window.announce_interrupted_maintenance()
+    # Only now that the window is on screen does the durable Explorer coverage
+    # reconciliation start, on its own worker: a pre-v10 corpus is reconciled in
+    # the background instead of blocking startup.
+    window.start_background_maintenance()
+    if (
+        enable_perf
+        and perf_collector is not None
+        and os.environ.get("ATOMIC_LAB_IDLE_MEASUREMENT") == "1"
+    ):
+        measurement_timer = perf_collector.measurement_timer
+        measurement_timer.setParent(window)
+
+        def finish_idle_measurement() -> None:
+            perf_collector.stop_measurement_window()
+            idle_report_path = Path(
+                os.environ.get(
+                    "ATOMIC_LAB_IDLE_REPORT",
+                    Path.home() / "atomic-lab-idle-measurement.json",
+                )
+            )
+            if perf_collector.save_measurement_report(idle_report_path):
+                print(f"Idle measurement report saved to: {idle_report_path}")
+
+        def finish_idle_measurement_at_deadline() -> None:
+            remaining_ns = perf_collector.finish_measurement_window_if_due()
+            if remaining_ns > 0:
+                remaining_ms = max(1, (remaining_ns + 999_999) // 1_000_000)
+                measurement_timer.start(int(remaining_ms))
+                return
+            finish_idle_measurement()
+
+        measurement_timer.timeout.connect(finish_idle_measurement_at_deadline)
+
+        def confirm_readiness_and_start() -> None:
+            answer = QMessageBox.question(
+                window,
+                "Idle performance measurement",
+                "Wait until Atomic Lab has fully settled, then select Yes. "
+                "The 60-second measurement will finish automatically.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            deadline_ns = perf_collector.start_measurement_window()
+            clock_ns = perf_collector.measurement_window.clock_ns
+            remaining_ms = max(
+                1,
+                (deadline_ns - clock_ns() + 999_999) // 1_000_000,
+            )
+            measurement_timer.start(int(remaining_ms))
+
+        try:
+            readiness_delay_seconds = max(
+                0.0,
+                float(os.environ.get("ATOMIC_LAB_IDLE_READINESS_DELAY_SECONDS", "1")),
+            )
+        except ValueError:
+            readiness_delay_seconds = 10.0
+        QTimer.singleShot(
+            int(readiness_delay_seconds * 1000),
+            confirm_readiness_and_start,
+        )
     result = app.exec()
-    database.close()
+
+    # Save performance report if instrumentation was enabled (best-effort)
+    if enable_perf and perf_collector is not None:
+        try:
+            report_path = Path(
+                os.environ.get(
+                    "ATOMIC_LAB_PERF_REPORT",
+                    Path.home() / "atomic-lab-perf-report.json",
+                )
+            )
+            if perf_collector.save_report(report_path):
+                print(f"Performance report saved to: {report_path}")
+        except Exception as e:
+            LOGGER.warning(f"Failed to save performance report: {e}")
+
+    _close_database_safely(database)
     return result
 
 

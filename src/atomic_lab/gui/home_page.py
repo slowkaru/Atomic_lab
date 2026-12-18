@@ -1,12 +1,28 @@
 from __future__ import annotations
 
+import html
+import logging
 import math
+import sqlite3
+import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Callable
 
 import chess
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QObject,
+    QPointF,
+    QRectF,
+    QRunnable,
+    QThreadPool,
+    Qt,
+    QTimer,
+    Signal,
+    Slot,
+)
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QFrame,
@@ -25,7 +41,10 @@ from atomic_lab.gui.layout_parts import PAGE_MARGINS, PAGE_SPACING
 from atomic_lab.gui.wheel_safe import WheelSafeComboBox
 from atomic_lab.storage.database import Database
 from atomic_lab.storage.repositories import (
+    AccuracyPoint,
+    CategoryCount,
     MoveRepository,
+    PlayerRating,
     RecentMistake,
     SettingsRepository,
     StatisticsRepository,
@@ -41,6 +60,7 @@ PANEL_ALT = "#1c2233"
 BORDER = "#2d3449"
 TEXT = "#f3f4fa"
 MUTED = "#a3abc0"
+LOGGER = logging.getLogger(__name__)
 
 # Colour accents used to make a mistake's classification easy to spot at a glance.
 CLASSIFICATION_COLORS = {"blunder": PINK, "mistake": "#ff825d", "inaccuracy": TEAL}
@@ -240,7 +260,7 @@ class ClockCard(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("ClockCard")
-        self.setMinimumWidth(218)
+        self.setMinimumWidth(224)
         self.setMaximumWidth(270)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         layout = QVBoxLayout(self)
@@ -347,7 +367,7 @@ class MistakeDonut(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.counts: dict[str, int] = {}
-        self.setMinimumSize(130, 130)
+        self.setMinimumSize(150, 150)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def set_counts(self, counts: dict[str, int]) -> None:
@@ -394,10 +414,14 @@ class PositionThumbnail(QWidget):
     def __init__(self, fen: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setFixedSize(74, 74)
+        self.set_fen(fen)
+
+    def set_fen(self, fen: str) -> None:
         try:
             self.board = chess.Board(fen)
         except ValueError:
             self.board = chess.Board()
+        self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
         painter = QPainter(self)
@@ -420,6 +444,184 @@ class PositionThumbnail(QWidget):
         painter.setPen(QPen(QColor("#3a4257"), 1))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1))
+
+
+class RecentMistakeRow(QPushButton):
+    open_requested = Signal(int, int)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._record: RecentMistake | None = None
+        self._compact = False
+        self.setObjectName("MistakeRow")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(12)
+        self.thumbnail = PositionThumbnail(chess.STARTING_FEN, self)
+        row.addWidget(self.thumbnail, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        copy = QVBoxLayout()
+        copy.setSpacing(4)
+        self.title = QLabel()
+        self.title.setObjectName("MistakeTitle")
+        self.title.setWordWrap(True)
+        self.bullet = QLabel("●")
+        self.bullet.setFixedWidth(13)
+        self.title_row = QHBoxLayout()
+        self.title_row.setSpacing(6)
+        self.title_row.addWidget(self.bullet, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.title_row.addWidget(self.title, 1)
+        self.detail = QLabel()
+        self.detail.setObjectName("MistakeDetail")
+        self.detail.setWordWrap(True)
+        self.move = QLabel()
+        self.move.setObjectName("MistakeMove")
+        copy.addLayout(self.title_row)
+        copy.addWidget(self.detail)
+        copy.addWidget(self.move)
+        row.addLayout(copy, 1)
+
+        self.open_label = QLabel("View Game  →")
+        self.open_label.setStyleSheet(
+            f"background:{PINK}; color:white; border-radius:10px; padding:6px 9px; "
+            "font-size:10px; font-weight:650;"
+        )
+        row.addWidget(self.open_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.clicked.connect(self._open_record)
+
+    def set_record(self, record: RecentMistake, *, compact: bool) -> None:
+        self._record = record
+        self.thumbnail.set_fen(record.position_fen)
+        self.set_compact_wide(compact)
+        self.title.setText(
+            f"{record.classification.title()} · "
+            f"{HomeDashboardPage._move_reference(record.ply, record.san)}"
+        )
+        self.bullet.setStyleSheet(
+            f"color:{CLASSIFICATION_COLORS.get(record.classification, MUTED)}; font-size:13px;"
+        )
+        detail_parts = [f"vs {record.opponent}"]
+        if record.opponent_elo:
+            detail_parts.append(f"({record.opponent_elo})")
+        if record.played_at:
+            detail_parts.append(f"· {record.played_at}")
+        self.detail.setText("  ".join(detail_parts))
+        self.move.setText(f"Ply {record.ply} · loss {record.eval_loss} cp")
+        self.setToolTip(
+            f"{record.classification.title()} · {HomeDashboardPage._move_reference(record.ply, record.san)}"
+        )
+
+    def set_compact_wide(self, compact: bool) -> None:
+        if self._compact == compact:
+            return
+        self._compact = compact
+        size = 58 if compact else 74
+        self.thumbnail.setFixedSize(size, size)
+        self.setMinimumHeight(66 if compact else 84)
+
+    def _open_record(self) -> None:
+        if self._record is not None:
+            self.open_requested.emit(self._record.game_id, self._record.ply)
+
+
+@dataclass(frozen=True)
+class _HomeDashboardSnapshot:
+    analyzed_games: int
+    quiz_attempts: int
+    quiz_correct: int
+    rating: PlayerRating | None
+    activity_streak: int
+    classifications: dict[str, int]
+    accuracy_history: tuple[AccuracyPoint, ...]
+    recurring_categories: tuple[CategoryCount, ...]
+    recent_mistakes: tuple[RecentMistake, ...]
+
+
+def _load_home_dashboard_snapshot(
+    database: Database, cancel_event: threading.Event
+) -> _HomeDashboardSnapshot | None:
+    with database.read_connection() as connection:
+        shared_connection = database.path == Path(":memory:")
+        if not shared_connection:
+            connection.set_progress_handler(
+                lambda: int(cancel_event.is_set()), 1000
+            )
+        connection.execute("BEGIN")
+        try:
+            statistics = StatisticsRepository(database)
+            moves = MoveRepository(database)
+            settings = SettingsRepository(database)
+            analyzed_games = statistics.analyzed_game_count(connection=connection)
+            if cancel_event.is_set():
+                return None
+            quiz_attempts, quiz_correct = statistics.quiz_totals(connection=connection)
+            rating = statistics.player_rating(connection=connection)
+            activity_streak = statistics.activity_streak(connection=connection)
+            classifications = statistics.classification_counts(connection=connection)
+            accuracy_history = statistics.quiz_accuracy_history(connection=connection)
+            main_filter = (
+                1
+                if settings.main_account_names_lower(connection=connection)
+                else None
+            )
+            recurring = moves.recurring_categories(
+                min_count=2,
+                is_main_player=main_filter,
+                connection=connection,
+            )
+            recent = moves.recent_mistakes(limit=3, connection=connection)
+            if cancel_event.is_set():
+                return None
+            return _HomeDashboardSnapshot(
+                analyzed_games=analyzed_games,
+                quiz_attempts=quiz_attempts,
+                quiz_correct=quiz_correct,
+                rating=rating,
+                activity_streak=activity_streak,
+                classifications=classifications,
+                accuracy_history=accuracy_history,
+                recurring_categories=tuple(recurring),
+                recent_mistakes=tuple(recent),
+            )
+        finally:
+            connection.rollback()
+            if not shared_connection:
+                connection.set_progress_handler(None, 0)
+
+
+class _HomeRefreshSignals(QObject):
+    finished = Signal(int, object)
+    failed = Signal(int, str)
+
+
+class _HomeDashboardWorker(QRunnable):
+    def __init__(
+        self,
+        database: Database,
+        generation: int,
+        cancel_event: threading.Event,
+    ) -> None:
+        super().__init__()
+        self.database = database
+        self.generation = generation
+        self.cancel_event = cancel_event
+        self.signals = _HomeRefreshSignals()
+
+    def run(self) -> None:
+        try:
+            snapshot = _load_home_dashboard_snapshot(self.database, self.cancel_event)
+        except sqlite3.OperationalError as exc:
+            if self.cancel_event.is_set():
+                self.signals.finished.emit(self.generation, None)
+            else:
+                LOGGER.exception("Home dashboard refresh query failed")
+                self.signals.failed.emit(self.generation, str(exc))
+        except Exception as exc:
+            LOGGER.exception("Home dashboard refresh failed")
+            self.signals.failed.emit(self.generation, str(exc))
+        else:
+            self.signals.finished.emit(self.generation, snapshot)
 
 
 class StatTile(QFrame):
@@ -562,6 +764,7 @@ class HomeDashboardPage(QWidget):
     navigate_requested = Signal(str)
     mistake_open_requested = Signal(int, int)
     display_name_saved = Signal(str)
+    refresh_failed = Signal(str)
 
     def __init__(
         self,
@@ -573,8 +776,17 @@ class HomeDashboardPage(QWidget):
         super().__init__(parent)
         self.database = database
         self.settings = SettingsRepository(database)
+        self._dashboard_snapshot: _HomeDashboardSnapshot | None = None
+        self._dashboard_cache_valid = False
+        self._refresh_generation = 0
+        self._refresh_pending = False
+        self._refresh_worker: _HomeDashboardWorker | None = None
+        self._refresh_cancel_event: threading.Event | None = None
+        self._worker_pool = QThreadPool(self)
+        self._worker_pool.setMaxThreadCount(1)
         self.setObjectName("HomeDashboardPage")
         self._layout_mode: str | None = None
+        self._compact_wide = False
         # Real quiz-accuracy history, kept so the range selector can re-slice it
         # without ever inventing data points.
         self._accuracy_points: list[tuple[str, float]] = []
@@ -604,7 +816,15 @@ class HomeDashboardPage(QWidget):
             self._returning = returning
         returning = self._returning
         prefix = "Welcome back" if returning else "Welcome"
-        self.welcome_title.setText(f"{prefix}, {clean_name}!" if clean_name else f"{prefix}!")
+        plain_text = f"{prefix}, {clean_name}!" if clean_name else f"{prefix}!"
+        if clean_name:
+            escaped_name = html.escape(clean_name)
+            self.welcome_title.setText(
+                f"{prefix}, <span style='color:{PINK};'>{escaped_name}</span>!"
+            )
+        else:
+            self.welcome_title.setText(plain_text)
+        self.welcome_title.setAccessibleName(plain_text)
         self.name_input.setVisible(not clean_name)
         self.save_name_button.setVisible(not clean_name)
         self.name_prompt.setVisible(not clean_name)
@@ -634,7 +854,7 @@ class HomeDashboardPage(QWidget):
             }}
             QPushButton#PanelLink:hover {{ color: #83eee5; }}
             QLabel#ClockIcon {{ color: {PINK}; font-size: 24px; }}
-            QLabel#ClockTime {{ color: {TEXT}; font-size: 24px; font-weight: 700; }}
+            QLabel#ClockTime {{ color: {TEXT}; font-size: 25px; font-weight: 700; }}
             QLabel#ClockDate {{ color: {MUTED}; font-size: 13px; }}
             QLabel#FocusTime {{ color: {TEXT}; font-size: 27px; font-weight: 750; }}
             QPushButton#TimerAdjust, QPushButton#TimerSecondary {{
@@ -650,10 +870,10 @@ class HomeDashboardPage(QWidget):
             QPushButton#TimerStart:disabled, QPushButton#TimerSecondary:disabled {{
                 color: #737b8c; background: #202536;
             }}
-            QLabel#StatIcon {{ font-size: 20px; }}
-            QLabel#StatValue {{ color: {TEXT}; font-size: 18px; font-weight: 700; }}
-            QLabel#StatName {{ color: {MUTED}; font-size: 11px; }}
-            QLabel#StatNote {{ color: {TEAL}; font-size: 11px; font-weight: 600; }}
+            QLabel#StatIcon {{ font-size: 22px; }}
+            QLabel#StatValue {{ color: {TEXT}; font-size: 20px; font-weight: 700; }}
+            QLabel#StatName {{ color: {MUTED}; font-size: 11.5px; }}
+            QLabel#StatNote {{ color: {TEAL}; font-size: 10.5px; font-weight: 600; }}
             QLabel#SuggestionIcon {{ font-size: 26px; }}
             QLabel#SuggestionTitle {{ color: {TEXT}; font-weight: 700; font-size: 13px; }}
             QLabel#SuggestionText {{ color: {MUTED}; font-size: 11.5px; }}
@@ -667,10 +887,11 @@ class HomeDashboardPage(QWidget):
                 text-align: left; padding: 12px;
             }}
             QPushButton#QuickAction:hover {{ border-color: rgba(255,255,255,0.55); }}
+            QPushButton#QuickAction:pressed {{ border-color: white; }}
             QPushButton#QuickAction:focus {{ border: 1px solid rgba(255,255,255,0.7); }}
             QPushButton#MistakeRow {{
                 border: 1px solid #242a3b; border-radius: 10px; background: #111622;
-                text-align: left; padding: 9px;
+                text-align: left; padding: 4px;
             }}
             QPushButton#MistakeRow:hover {{ background: #1d2435; border-color: {PINK}; }}
             QLabel#MistakeTitle {{ color: {TEXT}; font-size: 12px; font-weight: 700; }}
@@ -707,7 +928,7 @@ class HomeDashboardPage(QWidget):
         content = QWidget()
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(0, 0, 0, 0)
-        content_layout.setSpacing(14)
+        content_layout.setSpacing(12)
 
         self.header = QWidget()
         self.header_grid = QGridLayout(self.header)
@@ -726,6 +947,7 @@ class HomeDashboardPage(QWidget):
         self.dashboard_grid.setContentsMargins(0, 0, 0, 0)
         self.dashboard_grid.setHorizontalSpacing(14)
         self.dashboard_grid.setVerticalSpacing(14)
+        self.content_layout = content_layout
         self._make_panels()
         self._make_dashboard_columns()
         content_layout.addWidget(self.dashboard_grid_host)
@@ -737,7 +959,7 @@ class HomeDashboardPage(QWidget):
     def _make_banner(self) -> QFrame:
         banner = WelcomeBanner(self)
         banner.setObjectName("WelcomeBanner")
-        banner.setMinimumHeight(130)
+        banner.setMinimumHeight(168)
         banner.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         banner.setStyleSheet(
             f"""
@@ -746,7 +968,7 @@ class HomeDashboardPage(QWidget):
                 background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
                     stop:0 #151d30, stop:0.52 #1a2135, stop:1 #151a29);
             }}
-            QLabel#WelcomeTitle {{ color: {TEXT}; font-size: 23px; font-weight: 750; }}
+            QLabel#WelcomeTitle {{ color: {TEXT}; font-size: 24px; font-weight: 750; }}
             QLabel#WelcomeSubtitle {{ color: #d9ddeb; font-size: 14px; }}
             QLabel#BannerQuote {{ color: #e0e5f2; font-size: 12px; font-style: italic; }}
             QLabel#BannerSignature {{ color: #e7799a; font-size: 12px; font-style: italic; font-weight: 650; }}
@@ -754,10 +976,10 @@ class HomeDashboardPage(QWidget):
             """
         )
         row = QHBoxLayout(banner)
-        row.setContentsMargins(18, 8, 18, 8)
-        row.setSpacing(13)
+        row.setContentsMargins(16, 8, 16, 8)
+        row.setSpacing(12)
         self.mascot = MascotIllustration(banner)
-        self.mascot.setFixedWidth(148)
+        self.mascot.setFixedWidth(190)
         row.addWidget(self.mascot, 0, Qt.AlignmentFlag.AlignBottom)
 
         copy = QVBoxLayout()
@@ -765,7 +987,9 @@ class HomeDashboardPage(QWidget):
         copy.setSpacing(5)
         self.welcome_title = QLabel()
         self.welcome_title.setObjectName("WelcomeTitle")
-        self.welcome_title.setWordWrap(True)
+        self.welcome_title.setTextFormat(Qt.TextFormat.RichText)
+        self.welcome_title.setWordWrap(False)
+        self.welcome_title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.welcome_subtitle = QLabel("Keep going! Every move brings you closer to mastery.")
         self.welcome_subtitle.setObjectName("WelcomeSubtitle")
         self.welcome_subtitle.setWordWrap(True)
@@ -849,7 +1073,9 @@ class HomeDashboardPage(QWidget):
     def _make_stats_panel(self) -> None:
         self.stat_values: dict[str, QLabel] = {}
         self.stat_notes: dict[str, QLabel] = {}
+        self.stat_tiles: list[StatTile] = []
         stat_grid = QGridLayout()
+        self.stat_tiles_grid = stat_grid
         stat_grid.setContentsMargins(0, 0, 0, 0)
         stat_grid.setHorizontalSpacing(8)
         stat_grid.setVerticalSpacing(8)
@@ -861,6 +1087,7 @@ class HomeDashboardPage(QWidget):
         )
         for index, (key, icon, initial, title, color) in enumerate(items):
             tile = StatTile()
+            self.stat_tiles.append(tile)
             tile.clicked.connect(lambda: self.navigate_requested.emit("statistics"))
             tile_layout = QVBoxLayout(tile)
             tile_layout.setContentsMargins(8, 8, 8, 7)
@@ -915,7 +1142,7 @@ class HomeDashboardPage(QWidget):
         self.donut = MistakeDonut()
         body.addWidget(self.donut, 5)
         self.mistake_legend = QVBoxLayout()
-        self.mistake_legend.setSpacing(14)
+        self.mistake_legend.setSpacing(16)
         self.legend_values: dict[str, QLabel] = {}
         for key, title, color in (
             ("blunder", "Blunders", PINK),
@@ -937,7 +1164,7 @@ class HomeDashboardPage(QWidget):
         self.mistake_legend.addStretch(1)
         body.addLayout(self.mistake_legend, 6)
         self.mistakes_layout.addLayout(body, 1)
-        self.mistakes_panel.setMinimumHeight(336)
+        self.mistakes_panel.setMinimumHeight(312)
 
     def _make_suggestions_panel(self) -> None:
         suggestions = (
@@ -945,7 +1172,7 @@ class HomeDashboardPage(QWidget):
              "Start Quiz  →", "training", PINK),
             ("▥", "Review Your Mistakes", "Open your analyzed moves and game context.",
              "View Mistakes  →", "database", "#ad78f2"),
-            ("◈", "Explore Positions", "Atomic Explorer is coming soon — browse positions and tactics.",
+            ("◈", "Explore Positions", "Browse Atomic positions, continuations, and matching games from your imports.",
              "Open Explorer  →", "explore", TEAL),
         )
         self.suggestion_details: dict[str, QLabel] = {}
@@ -991,14 +1218,22 @@ class HomeDashboardPage(QWidget):
             card.setMinimumHeight(86)
             self.suggestion_details[target] = description
             self.suggestions_layout.addWidget(card, 1)
-        self.suggestions_panel.setMinimumHeight(404)
+        self.suggestions_panel.setMinimumHeight(384)
 
     def _make_recent_panel(self) -> None:
         self.recent_body = QVBoxLayout()
         self.recent_body.setContentsMargins(0, 0, 0, 0)
         self.recent_body.setSpacing(9)
+        self._recent_empty_label = QLabel(
+            "No analyzed mistakes yet. Review a game to see your recent positions here."
+        )
+        self._recent_empty_label.setObjectName("EmptyState")
+        self._recent_empty_label.setWordWrap(True)
+        self._recent_empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._recent_rows: list[RecentMistakeRow] = []
+        self.recent_body.addWidget(self._recent_empty_label, 1)
         self.recent_layout.addLayout(self.recent_body, 1)
-        self.recent_panel.setMinimumHeight(276)
+        self.recent_panel.setMinimumHeight(270)
 
     def _make_quick_panel(self) -> None:
         grid = QGridLayout()
@@ -1015,7 +1250,7 @@ class HomeDashboardPage(QWidget):
         for index, (icon, title, detail, target, first, second) in enumerate(actions):
             button = QPushButton()
             button.setObjectName("QuickAction")
-            button.setMinimumHeight(76)
+            button.setMinimumHeight(86)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setStyleSheet(
                 f"QPushButton#QuickAction {{ background:qlineargradient(x1:0,y1:0,x2:1,y2:1,"
@@ -1025,14 +1260,14 @@ class HomeDashboardPage(QWidget):
             row.setContentsMargins(10, 8, 8, 8)
             row.setSpacing(8)
             emblem = QLabel(icon)
-            emblem.setStyleSheet("color:#ffffffb8; font-size:29px;")
+            emblem.setStyleSheet("color:#ffffffd8; font-size:33px;")
             emblem.setAlignment(Qt.AlignmentFlag.AlignCenter)
             copy = QVBoxLayout()
             copy.setSpacing(3)
             name = QLabel(title)
-            name.setStyleSheet("color:white; font-size:12px; font-weight:700;")
+            name.setStyleSheet("color:white; font-size:13px; font-weight:700;")
             desc = QLabel(detail)
-            desc.setStyleSheet("color:#ffffffcc; font-size:9px;")
+            desc.setStyleSheet("color:#ffffffd0; font-size:10px;")
             desc.setWordWrap(True)
             copy.addWidget(name)
             copy.addWidget(desc)
@@ -1043,7 +1278,7 @@ class HomeDashboardPage(QWidget):
             grid.addWidget(button, index // 2, index % 2)
             self.quick_action_buttons[target] = button
         self.quick_layout.addLayout(grid, 1)
-        self.quick_panel.setMinimumHeight(236)
+        self.quick_panel.setMinimumHeight(248)
 
     def _save_display_name(self) -> None:
         name = self.name_input.text().strip()
@@ -1056,30 +1291,95 @@ class HomeDashboardPage(QWidget):
         self.display_name_saved.emit(name)
 
     def refresh_data(self) -> None:
-        statistics = StatisticsRepository(self.database)
+        if self._dashboard_cache_valid or self._refresh_worker is not None:
+            return
+        self._start_dashboard_refresh()
 
-        analyzed = statistics.analyzed_game_count()
+    def invalidate_data(self) -> None:
+        self._dashboard_cache_valid = False
+        self._refresh_generation += 1
+        if self._refresh_worker is not None:
+            self._refresh_pending = True
+            if self._refresh_cancel_event is not None:
+                self._refresh_cancel_event.set()
+            return
+        self._start_dashboard_refresh()
+
+    def _start_dashboard_refresh(self) -> None:
+        if self._refresh_worker is not None:
+            return
+        cancel_event = threading.Event()
+        worker = _HomeDashboardWorker(
+            self.database, self._refresh_generation, cancel_event
+        )
+        worker.signals.finished.connect(self._dashboard_refresh_finished)
+        worker.signals.failed.connect(self._dashboard_refresh_failed)
+        self._refresh_worker = worker
+        self._refresh_cancel_event = cancel_event
+        self._worker_pool.start(worker)
+
+    @Slot(int, object)
+    def _dashboard_refresh_finished(
+        self, generation: int, snapshot: _HomeDashboardSnapshot | None
+    ) -> None:
+        self._refresh_worker = None
+        self._refresh_cancel_event = None
+        if generation == self._refresh_generation and snapshot is not None:
+            self._dashboard_snapshot = snapshot
+            self._apply_dashboard_snapshot(snapshot)
+            self._dashboard_cache_valid = True
+        if self._refresh_pending:
+            self._refresh_pending = False
+            self._start_dashboard_refresh()
+
+    @Slot(int, str)
+    def _dashboard_refresh_failed(self, generation: int, message: str) -> None:
+        self._refresh_worker = None
+        self._refresh_cancel_event = None
+        if generation == self._refresh_generation:
+            self.refresh_failed.emit(message)
+        if self._refresh_pending:
+            self._refresh_pending = False
+            self._start_dashboard_refresh()
+
+    def _apply_dashboard_snapshot(self, snapshot: _HomeDashboardSnapshot) -> None:
+        analyzed = snapshot.analyzed_games
         self.stat_values["games"].setText(f"{analyzed:,}")
-        self.stat_notes["games"].setText("from your database" if analyzed else "No games analyzed yet")
+        self.stat_notes["games"].setText(
+            "from your database" if analyzed else "No games analyzed yet"
+        )
 
-        attempts, correct = statistics.quiz_totals()
-        accuracy = (correct / attempts * 100.0) if attempts else None
-        self.stat_values["quiz_accuracy"].setText(f"{accuracy:.0f}%" if accuracy is not None else "—")
-        self.stat_notes["quiz_accuracy"].setText(f"{attempts} attempts" if attempts else "No quiz attempts yet")
+        accuracy = (
+            snapshot.quiz_correct / snapshot.quiz_attempts * 100.0
+            if snapshot.quiz_attempts
+            else None
+        )
+        self.stat_values["quiz_accuracy"].setText(
+            f"{accuracy:.0f}%" if accuracy is not None else "—"
+        )
+        self.stat_notes["quiz_accuracy"].setText(
+            f"{snapshot.quiz_attempts} attempts"
+            if snapshot.quiz_attempts
+            else "No quiz attempts yet"
+        )
 
-        rating = statistics.player_rating()
+        rating = snapshot.rating
         if rating is not None:
             self.stat_values["rating"].setText(f"{rating.rating:,}")
-            self.stat_notes["rating"].setText(f"{rating.source} · {rating.sample} games")
+            self.stat_notes["rating"].setText(
+                f"{rating.source} · {rating.sample} games"
+            )
         else:
             self.stat_values["rating"].setText("—")
             self.stat_notes["rating"].setText("No rating data")
 
-        streak = statistics.activity_streak()
+        streak = snapshot.activity_streak
         self.stat_values["streak"].setText(str(streak))
-        self.stat_notes["streak"].setText("consecutive days" if streak else "Start a review streak")
+        self.stat_notes["streak"].setText(
+            "consecutive days" if streak else "Start a review streak"
+        )
 
-        counts = statistics.classification_counts()
+        counts = snapshot.classifications
         self.donut.set_counts(counts)
         total = sum(counts.values())
         for key, value in self.legend_values.items():
@@ -1088,11 +1388,11 @@ class HomeDashboardPage(QWidget):
             value.setText(f"{count} ({percent}%)" if total else "0")
 
         self._accuracy_points = [
-            (point.date, point.accuracy) for point in statistics.quiz_accuracy_history()
+            (point.date, point.accuracy) for point in snapshot.accuracy_history
         ]
         self._refresh_accuracy_chart()
-        self._refresh_suggestions(counts)
-        self._refresh_recent_mistakes()
+        self._refresh_suggestions(counts, snapshot.recurring_categories)
+        self._render_recent_mistakes(snapshot.recent_mistakes)
 
     def _refresh_accuracy_chart(self) -> None:
         """Re-slice real quiz history for the selected date range.
@@ -1103,11 +1403,12 @@ class HomeDashboardPage(QWidget):
         limit = int(self.accuracy_range.currentData() or 0)
         self.accuracy_chart.set_points(self._accuracy_points, limit=limit)
 
-    def _refresh_suggestions(self, counts: dict[str, int]) -> None:
+    def _refresh_suggestions(
+        self,
+        counts: dict[str, int],
+        recurring: tuple[CategoryCount, ...],
+    ) -> None:
         """Populate the suggestion cards from the player's real stored data."""
-        moves = MoveRepository(self.database)
-        main_filter = 1 if self.settings.main_account_names_lower() else None
-        recurring = moves.recurring_categories(min_count=2, is_main_player=main_filter)
         if recurring:
             top = recurring[0]
             self.suggestion_details["training"].setText(
@@ -1138,75 +1439,21 @@ class HomeDashboardPage(QWidget):
         san_text = san.strip()
         return f"{number}{suffix} {san_text}".strip()
 
-    def _refresh_recent_mistakes(self) -> None:
-        while self.recent_body.count():
-            item = self.recent_body.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
-
-        records = MoveRepository(self.database).recent_mistakes(limit=3)
-        if not records:
-            empty = QLabel("No analyzed mistakes yet. Review a game to see your recent positions here.")
-            empty.setObjectName("EmptyState")
-            empty.setWordWrap(True)
-            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.recent_body.addWidget(empty, 1)
-            return
-
-        for record in records:
-            self.recent_body.addWidget(self._make_mistake_row(record))
-
-    def _make_mistake_row(self, record: RecentMistake) -> QPushButton:
-        button = QPushButton()
-        button.setObjectName("MistakeRow")
-        button.setCursor(Qt.CursorShape.PointingHandCursor)
-        button.setMinimumHeight(84)
-        row = QHBoxLayout(button)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(12)
-        thumbnail = PositionThumbnail(record.position_fen)
-        row.addWidget(thumbnail, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        copy = QVBoxLayout()
-        copy.setSpacing(4)
-        title = QLabel(
-            f"{record.classification.title()} · {self._move_reference(record.ply, record.san)}"
-        )
-        title.setObjectName("MistakeTitle")
-        title.setWordWrap(True)
-        classification_color = CLASSIFICATION_COLORS.get(record.classification, MUTED)
-        title_row = QHBoxLayout()
-        title_row.setSpacing(6)
-        bullet = QLabel("●")
-        bullet.setStyleSheet(f"color:{classification_color}; font-size:13px;")
-        title_row.addWidget(bullet, 0, Qt.AlignmentFlag.AlignVCenter)
-        title_row.addWidget(title, 1)
-        detail_parts = [f"vs {record.opponent}"]
-        if record.opponent_elo:
-            detail_parts.append(f"({record.opponent_elo})")
-        if record.played_at:
-            detail_parts.append(f"· {record.played_at}")
-        detail = QLabel("  ".join(detail_parts))
-        detail.setObjectName("MistakeDetail")
-        detail.setWordWrap(True)
-        move = QLabel(f"Ply {record.ply} · loss {record.eval_loss} cp")
-        move.setObjectName("MistakeMove")
-        copy.addLayout(title_row)
-        copy.addWidget(detail)
-        copy.addWidget(move)
-        row.addLayout(copy, 1)
-
-        open_label = QLabel("View Game  →")
-        open_label.setStyleSheet(
-            f"background:{PINK}; color:white; border-radius:10px; padding:6px 9px; font-size:10px; font-weight:650;"
-        )
-        row.addWidget(open_label, 0, Qt.AlignmentFlag.AlignVCenter)
-        button.clicked.connect(
-            lambda _checked=False, game_id=record.game_id, ply=record.ply:
-            self.mistake_open_requested.emit(game_id, ply)
-        )
-        return button
+    def _render_recent_mistakes(
+        self, records: tuple[RecentMistake, ...]
+    ) -> None:
+        for index, record in enumerate(records):
+            if index == len(self._recent_rows):
+                row = RecentMistakeRow(self)
+                row.open_requested.connect(self.mistake_open_requested.emit)
+                self._recent_rows.append(row)
+                self.recent_body.insertWidget(index, row)
+            row = self._recent_rows[index]
+            row.set_record(record, compact=self._compact_wide)
+            row.show()
+        for row in self._recent_rows[len(records):]:
+            row.hide()
+        self._recent_empty_label.setVisible(not records)
 
     def _reflow(self, width: int) -> None:
         mode = "wide" if width >= 1100 else "medium" if width >= 760 else "narrow"
@@ -1233,7 +1480,7 @@ class HomeDashboardPage(QWidget):
             self.dashboard_grid.addWidget(self.quick_panel, 4, 0)
             self.dashboard_grid.addWidget(self.timer_panel, 5, 0)
             self.dashboard_grid.setColumnStretch(0, 1)
-            self.stats_panel.setMinimumHeight(310)
+            self.stats_panel.setMinimumHeight(330)
         elif width < 1100:
             for column in self.dashboard_columns:
                 column.hide()
@@ -1247,7 +1494,7 @@ class HomeDashboardPage(QWidget):
             self.dashboard_grid.setColumnStretch(0, 1)
             self.dashboard_grid.setColumnStretch(1, 1)
             self.dashboard_grid.setRowStretch(0, 1)
-            self.stats_panel.setMinimumHeight(298)
+            self.stats_panel.setMinimumHeight(344)
         else:
             self.header_grid.addWidget(self.clock_card, 0, 1)
             self.dashboard_grid.setColumnStretch(0, 52)
@@ -1263,9 +1510,57 @@ class HomeDashboardPage(QWidget):
                 column_layout.addWidget(lower_panel, lower_stretch)
                 column.show()
                 self.dashboard_grid.addWidget(column, 0, index)
-            self.stats_panel.setMinimumHeight(326)
+            self.stats_panel.setMinimumHeight(352)
         self.updateGeometry()
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt override
         super().resizeEvent(event)
         self._reflow(event.size().width())
+        self._set_compact_wide(
+            event.size().width() >= 1100 and event.size().height() <= 800
+        )
+
+    def _set_compact_wide(self, compact: bool) -> None:
+        if compact == self._compact_wide:
+            return
+
+        self._compact_wide = compact
+        standard_stats_height = {
+            "wide": 352,
+            "medium": 344,
+            "narrow": 330,
+        }[self._layout_mode]
+        self.banner.setMinimumHeight(144 if compact else 168)
+        self.accuracy_chart.setMinimumHeight(96 if compact else 132)
+        self.stats_panel.setMinimumHeight(
+            300 if compact else standard_stats_height
+        )
+        self.stats_layout.setContentsMargins(
+            12 if compact else 14,
+            8 if compact else 12,
+            12 if compact else 14,
+            8 if compact else 14,
+        )
+        self.stats_layout.setSpacing(6 if compact else 10)
+        self.stat_tiles_grid.setVerticalSpacing(6 if compact else 8)
+        for tile in self.stat_tiles:
+            tile.layout().setContentsMargins(
+                6 if compact else 8,
+                4 if compact else 8,
+                6 if compact else 8,
+                4 if compact else 7,
+            )
+        self.recent_layout.setContentsMargins(
+            10 if compact else 14,
+            8 if compact else 12,
+            10 if compact else 14,
+            8 if compact else 14,
+        )
+        self.recent_layout.setSpacing(6 if compact else 10)
+        self.recent_body.setSpacing(6 if compact else 9)
+        self.content_layout.setSpacing(8 if compact else 12)
+        for column_layout in self.dashboard_column_layouts:
+            column_layout.setSpacing(10 if compact else 14)
+        for row in self._recent_rows:
+            row.set_compact_wide(compact)
+        self.updateGeometry()

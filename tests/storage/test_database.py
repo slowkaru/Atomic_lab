@@ -37,6 +37,28 @@ def test_database_migrates_and_creates_schema(tmp_path: Path) -> None:
     database.close()
 
 
+def test_recent_mistake_join_uses_imported_game_index(tmp_path: Path) -> None:
+    database = open_database(tmp_path / "home-query-index.db")
+    plan = database.connection.execute(
+        """
+        EXPLAIN QUERY PLAN
+        SELECT m.id, ig.white
+        FROM move_analyses AS m
+        JOIN games AS g ON g.id = m.game_id
+        LEFT JOIN imported_games AS ig ON ig.analyzed_game_id = g.id
+        WHERE m.classification IN ('blunder', 'mistake', 'inaccuracy')
+        ORDER BY m.id DESC
+        LIMIT 3
+        """
+    ).fetchall()
+    details = [row[3] for row in plan]
+
+    assert any("USING INDEX idx_imported_games_analyzed_game_id" in item for item in details)
+    assert not any("SCAN ig" in item for item in details)
+    assert database.schema_version() == SCHEMA_VERSION
+    database.close()
+
+
 def test_game_and_move_analysis_round_trip(tmp_path: Path) -> None:
     database = open_database(tmp_path / "lab.db")
     games = GameRepository(database)

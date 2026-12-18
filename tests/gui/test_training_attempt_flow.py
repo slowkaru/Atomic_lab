@@ -10,8 +10,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import chess
+import chess.engine
 import pytest
 
+from atomic_lab.domain.analysis import EngineVariation, PositionAnalysis
 from atomic_lab.gui.training_page import TrainingPage
 from atomic_lab.storage.database import Database
 from atomic_lab.storage.repositories import (
@@ -204,4 +206,133 @@ def test_try_again_returns_to_the_latest_decision_point(qtbot, tmp_path: Path) -
         assert page.player_moves_done == 1
         assert page.quiz_failed is False
         assert page.board.best_move is None
+        page.close()
+
+
+# --------------------------------------------------------------------------- #
+# Phase 1 — a Good alternative is accepted with a distinct BLUE best-move arrow
+# --------------------------------------------------------------------------- #
+
+# White: Kh1, Pe2. Black: Ke8, Ra2. White to move; e2-e3 is the engine's top
+# choice and h1-g1 is a sound alternative that loses almost no winning chances.
+GOOD_FEN = "4k3/8/8/8/8/8/r3P3/7K w - - 0 1"
+GOOD_BEST_UCI = "e2e3"
+GOOD_ALT_UCI = "h1g1"
+GOOD_STORED_UCI = "h1h2"
+
+
+def _analysis(fen: str, pv: tuple[str, ...], *, cp: int = 0) -> PositionAnalysis:
+    variation = EngineVariation(
+        multipv=1,
+        score_white=chess.engine.PovScore(chess.engine.Cp(cp), chess.WHITE),
+        pv=pv,
+    )
+    return PositionAnalysis(fen=fen, depth=12, nodes=5_000, variations=(variation,))
+
+
+def _seed_good_alternative(database: Database) -> None:
+    game_id = GameRepository(database).create("Alice", "Bob", "*", GOOD_FEN, "", "review")
+    MoveRepository(database).add(
+        game_id=game_id,
+        ply=1,
+        position_fen=GOOD_FEN,
+        move_uci=GOOD_STORED_UCI,
+        san="Kh2",
+        best_move=GOOD_BEST_UCI,
+        eval_before=30,
+        eval_after=-150,
+        eval_loss=180,
+        variations=[{"multipv": 1, "score_white_cp": 30, "pv": [GOOD_BEST_UCI]}],
+        explanation="Engine facts.",
+        classification="mistake",
+        category="tactics",
+    )
+
+
+def _play_good_alternative(page: TrainingPage, *, auto_reply: bool) -> None:
+    """Drive the engine-review path with a Good alternative (not the top move)."""
+    assert page.session is not None
+    before = _analysis(GOOD_FEN, (GOOD_BEST_UCI,), cp=30)
+    page.session.play(GOOD_ALT_UCI)
+    after = _analysis(page.session.fen(), ("e8e7",), cp=10)
+    page._complete_move_review(
+        before, after, GOOD_ALT_UCI, chess.WHITE, 1, False,
+        auto_reply=auto_reply, quiz_turn=True,
+    )
+
+
+def test_good_alternative_is_accepted_with_a_blue_best_move_arrow(
+    qtbot, tmp_path: Path
+) -> None:
+    with Database(tmp_path / "good_alt.db") as database:
+        database.migrate()
+        _seed_good_alternative(database)
+        page = TrainingPage(database, engine_path=None)
+        qtbot.addWidget(page)
+        page.generate_button.click()
+        assert page.session is not None and page.session.ply == 0
+
+        _play_good_alternative(page, auto_reply=False)
+
+        # Accepted as a good move — never failed for differing from the top choice.
+        assert page.quiz_failed is False
+        assert page.quiz_completed is True
+        assert page.player_moves_done == 1
+        assert "Good move" in page.prompt.text()
+        assert "Incorrect" not in page.prompt.text()
+        # The engine's best move is shown as a distinct BLUE arrow.
+        assert page.board.best_move_arrow == GOOD_BEST_UCI
+        assert page.board.best_move_arrow_color == "#2f6fed"
+        assert GOOD_BEST_UCI in page.explanation.toPlainText()
+        # Not the red threat arrow, and not a hint arrow claiming the played move was best.
+        assert page.board.threat_arrows == []
+        assert page.board.best_move is None
+        # The puzzle is persisted as solved with a correct attempt.
+        assert page.service.completed_quizzes()
+        page.close()
+
+
+def test_good_alternative_does_not_fully_solve_a_multi_step_quiz(
+    qtbot, tmp_path: Path
+) -> None:
+    with Database(tmp_path / "good_alt_multi.db") as database:
+        database.migrate()
+        _seed_good_alternative(database)
+        page = TrainingPage(database, engine_path=None)
+        qtbot.addWidget(page)
+        page.generate_button.click()
+        assert page.session is not None and page.session.ply == 0
+
+        _play_good_alternative(page, auto_reply=True)
+
+        # A single Good move advances one step but does not solve the multi-step quiz.
+        assert page.player_moves_done == 1
+        assert page.quiz_completed is False
+        assert page.quiz_failed is False
+        assert page._awaiting_engine_reply is True
+        assert page.board.best_move_arrow == GOOD_BEST_UCI
+
+        # Let the scheduled engine reply apply so no timer leaks into teardown.
+        qtbot.waitUntil(lambda: page.session is not None and page.session.ply == 2, timeout=2000)
+        assert page.quiz_completed is False
+        page.close()
+
+
+def test_completed_quiz_is_not_regenerated_as_the_next_puzzle(
+    qtbot, tmp_path: Path
+) -> None:
+    with Database(tmp_path / "no_regen.db") as database:
+        database.migrate()
+        _seed_mistake(database)  # a single mistake -> exactly one puzzle
+        page = TrainingPage(database, engine_path=None)
+        qtbot.addWidget(page)
+        page.generate_button.click()
+
+        page._on_move_played("e2e4")
+        assert page.quiz_completed is True
+        solved_key = page.current_quiz.puzzle_key
+
+        # Generating again must not offer the same solved puzzle under a new id.
+        assert page.service.generate("mistakes", count=1) == []
+        assert page.service.quizzes.is_puzzle_completed(solved_key) is True
         page.close()

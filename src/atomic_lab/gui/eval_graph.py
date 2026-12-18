@@ -15,6 +15,7 @@ class EvalPoint:
     eval_white_cp: int
     classification: str = "good"
     san: str = ""
+    eval_label: str | None = None
 
 
 class EvaluationGraphWidget(QWidget):
@@ -97,7 +98,8 @@ class EvaluationGraphWidget(QWidget):
             label = f"Ply {point.ply}"
             if point.san:
                 label += f" ({point.san})"
-            label += f": {point.eval_white_cp / 100:+.2f}"
+            score_label = point.eval_label or f"{point.eval_white_cp / 100:+.2f}"
+            label += f": {score_label}"
             if point.classification:
                 label += f" • {point.classification}"
             self.setToolTip(label)

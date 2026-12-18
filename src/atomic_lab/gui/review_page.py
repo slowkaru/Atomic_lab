@@ -34,7 +34,7 @@ from atomic_lab.ai.coach import Coach
 from atomic_lab.ai.config import AISettings
 from atomic_lab.ai.credentials import CredentialStore
 from atomic_lab.domain.game import GameSession
-from atomic_lab.domain.rules import AtomicRulesError, board_from_fen
+from atomic_lab.domain.rules import AtomicRulesError, board_from_fen, mover_score_to_white
 from atomic_lab.domain.variations import VariationTree
 from atomic_lab.engine.uci import EngineSettings, UCIEngine
 from atomic_lab.gui.board_widget import ArrowSpec, BoardWidget
@@ -69,9 +69,12 @@ _CATEGORY_DESCRIPTIONS = {
 }
 
 
-def _to_white_cp(eval_mover_cp: int, ply: int) -> int:
-    mover = chess.WHITE if ply % 2 == 1 else chess.BLACK
-    return eval_mover_cp if mover == chess.WHITE else -eval_mover_cp
+def _record_mover(record: MoveAnalysisRecord) -> chess.Color:
+    return board_from_fen(record.position_fen).turn
+
+
+def _to_white_cp(eval_mover_cp: int, mover: chess.Color) -> int:
+    return mover_score_to_white(eval_mover_cp, mover)
 
 
 def _is_chesscom_game(headers: dict[str, str]) -> bool:
@@ -107,6 +110,8 @@ class ReviewPage(QWidget):
         engine_path: Path | None,
         credentials: CredentialStore,
         parent: QWidget | None = None,
+        *,
+        defer_initial_load: bool = False,
     ) -> None:
         super().__init__(parent)
         self.database = database
@@ -142,9 +147,18 @@ class ReviewPage(QWidget):
 
         self.cancel_event = threading.Event()
         self._worker = None
+        self._saved_games_loaded = False
+        # Phase 10K.2: central shutdown gate.
+        self._shutting_down = False
         self.coach = self._make_coach()
         self._build_ui()
-        self.refresh_saved_games()
+        if not defer_initial_load:
+            self.refresh_saved_games()
+
+    def ensure_saved_games_loaded(self) -> None:
+        """Load the saved-games list once, on first visit (see :meth:`refresh_saved_games`)."""
+        if not self._saved_games_loaded:
+            self.refresh_saved_games()
 
     def _make_coach(self) -> Coach:
         settings = AISettings(
@@ -252,6 +266,34 @@ class ReviewPage(QWidget):
         # instead of pushing the page taller than the window and clipping it.
         sidebar_scroll, right_layout = scrollable_sidebar()
 
+        # Informational notice for Chess.com users. It lives in the scrolling
+        # sidebar (never the board column) and hides itself as soon as a game is
+        # loaded for review, so it does not obstruct the board or the controls.
+        # The whole row is wrapped in a container so it can be hidden cleanly
+        # (hiding individual layout items would still reserve space).
+        self.chesscom_notice_widget = QWidget()
+        notice_row = QHBoxLayout(self.chesscom_notice_widget)
+        notice_row.setContentsMargins(0, 0, 0, 0)
+        self.chesscom_review_notice = QLabel(
+            "<b>Review a Chess.com game</b><br>"
+            "Automatic Chess.com importing is temporarily unavailable. To review your "
+            "game, copy or export its PGN from Chess.com and paste it into the box below."
+        )
+        self.chesscom_review_notice.setObjectName("ChesscomReviewNotice")
+        self.chesscom_review_notice.setTextFormat(Qt.TextFormat.RichText)
+        self.chesscom_review_notice.setWordWrap(True)
+        self.chesscom_review_notice.setStyleSheet(
+            "background:#eef3ff; color:#1b2a4a; border:1px solid #b8c8ea;"
+            "padding:6px 10px; border-radius:6px;"
+        )
+        notice_row.addWidget(self.chesscom_review_notice, 1)
+        self.chesscom_paste_button = QPushButton("Paste PGN")
+        self.chesscom_paste_button.setToolTip(
+            "Jump to the manual PGN box to paste a Chess.com game."
+        )
+        notice_row.addWidget(self.chesscom_paste_button)
+        right_layout.addWidget(self.chesscom_notice_widget)
+
         right_layout.addWidget(section_label("Paste game PGN"))
         self.pgn_edit = QTextEdit()
         self.pgn_edit.setPlaceholderText(
@@ -332,6 +374,7 @@ class ReviewPage(QWidget):
 
         self.import_button.clicked.connect(self._import_pgn)
         self.load_pasted_button.clicked.connect(self._load_pasted_pgn)
+        self.chesscom_paste_button.clicked.connect(self._focus_manual_pgn_box)
         self.analyse_button.clicked.connect(self._analyse)
         self.export_button.clicked.connect(self._export_pgn)
         self.open_analysis_button.clicked.connect(self._open_current_in_analysis)
@@ -359,6 +402,7 @@ class ReviewPage(QWidget):
         self._refresh_variation_selector()
 
     def refresh_saved_games(self) -> None:
+        self._saved_games_loaded = True
         current_id = self.saved_games_combo.currentData()
         self.saved_games_combo.clear()
         games = self.games.analyzed_games(limit=50)
@@ -424,6 +468,7 @@ class ReviewPage(QWidget):
             black=game.black,
             result=game.result,
         )
+        self._hide_chesscom_notice()
 
     def open_game_at_ply(self, game_id: int, ply: int) -> bool:
         """Load an analyzed game by id and jump directly to the given ply."""
@@ -469,14 +514,15 @@ class ReviewPage(QWidget):
                     continue
                 if value and not merged.get(key):
                     merged[key] = value
-        existing_match = self.database.connection.execute(
-            "SELECT id FROM games WHERE white = ? AND black = ? AND pgn = ? ORDER BY id DESC LIMIT 1",
-            (
-                merged.get("White", "White"),
-                merged.get("Black", "Black"),
-                pgn_text,
-            ),
-        ).fetchone()
+        with self.database.shared_read() as connection:
+            existing_match = connection.execute(
+                "SELECT id FROM games WHERE white = ? AND black = ? AND pgn = ? ORDER BY id DESC LIMIT 1",
+                (
+                    merged.get("White", "White"),
+                    merged.get("Black", "Black"),
+                    pgn_text,
+                ),
+            ).fetchone()
         if existing_match is not None:
             existing_game = self.games.get(int(existing_match["id"]))
             if existing_game is not None:
@@ -522,6 +568,7 @@ class ReviewPage(QWidget):
                 self.table.setItem(row, column, item)
         self.table.resizeColumnsToContents()
         self._go_to_ply(0)
+        self._hide_chesscom_notice()
 
     def _open_current_in_analysis(self) -> None:
         """Send the currently loaded PGN to the Analysis tab (reliable review)."""
@@ -542,6 +589,15 @@ class ReviewPage(QWidget):
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid PGN", str(exc))
             return
+
+    def _focus_manual_pgn_box(self) -> None:
+        """Route the Chess.com notice button to the manual PGN input box."""
+        self.pgn_edit.setFocus()
+        self.pgn_edit.ensureCursorVisible()
+
+    def _hide_chesscom_notice(self) -> None:
+        """Hide the Chess.com notice once a game is loaded for review."""
+        self.chesscom_notice_widget.hide()
 
     def _import_pgn(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Import Atomic Chess PGN", "", "PGN files (*.pgn);;All files (*.*)")
@@ -565,6 +621,9 @@ class ReviewPage(QWidget):
             )
 
     def _analyse(self) -> None:
+        # Phase 10K.2: central shutdown gate — reject new work when shutdown has started.
+        if self._shutting_down:
+            return
         if self.engine_path is None:
             QMessageBox.warning(self, "Engine unavailable", "Fairy-Stockfish is not installed.")
             return
@@ -584,6 +643,7 @@ class ReviewPage(QWidget):
         self.metadata_label.setText(format_game_metadata(self._parsed_headers))
         self.metadata_label.show()
         self.session = parsed.session
+        self._hide_chesscom_notice()
         self.cancel_event = threading.Event()
         self.analyse_button.setEnabled(False)
         total_moves = len(parsed.session.records)
@@ -622,7 +682,7 @@ class ReviewPage(QWidget):
                     cancel_event=self.cancel_event,
                 )
 
-        self._worker = run_async(run_review, self._review_done, self._review_failed)
+        self._worker = run_async(run_review, self._review_done, self._review_failed, context=self)
 
     def _close_progress_dialog(self) -> None:
         if hasattr(self, "progress_dialog") and self.progress_dialog is not None:
@@ -634,8 +694,15 @@ class ReviewPage(QWidget):
             self.progress_dialog.close()
 
     def _review_done(self, result: ReviewResult) -> None:
+        # Mandatory lifecycle cleanup (worker reference, progress dialog, button
+        # state) always runs -- it must not be skipped during shutdown.
+        self._worker = None
         self._close_progress_dialog()
         self.analyse_button.setEnabled(True)
+        # Phase 10K.4: on shutdown suppress the timeline/saved-games refresh and
+        # the follow-up signal instead of populating a window that is closing.
+        if self._shutting_down:
+            return
         self.review_result = result
         self._current_game_id = result.game_id
         if self._imported_game_id is not None:
@@ -692,7 +759,7 @@ class ReviewPage(QWidget):
             graph_points.append(
                 EvalPoint(
                     ply=max(0, first.ply - 1),
-                    eval_white_cp=_to_white_cp(first.eval_before, first.ply),
+                    eval_white_cp=_to_white_cp(first.eval_before, _record_mover(first)),
                     classification="good",
                     san="Start",
                 )
@@ -702,7 +769,7 @@ class ReviewPage(QWidget):
             self.table.insertRow(row)
             move_num = (record.ply + 1) // 2
             move_label = f"{move_num}." if record.ply % 2 == 1 else f"{move_num}..."
-            eval_after_white = _to_white_cp(record.eval_after, record.ply)
+            eval_after_white = _to_white_cp(record.eval_after, _record_mover(record))
             if self._classification_enabled:
                 category_text = (
                     record.mistake_category.replace("_", " ").title()
@@ -752,8 +819,13 @@ class ReviewPage(QWidget):
             self._go_to_ply(0)
 
     def _review_failed(self, message: str) -> None:
+        # Mandatory lifecycle cleanup first, even during shutdown.
+        self._worker = None
         self._close_progress_dialog()
         self.analyse_button.setEnabled(True)
+        # Phase 10K.4: never raise an error dialog while the application exits.
+        if self._shutting_down:
+            return
         if "cancelled" not in message.lower():
             QMessageBox.warning(self, "Review failed", message)
 
@@ -804,7 +876,7 @@ class ReviewPage(QWidget):
                 record.move_uci if record.move_uci != record.best_move else None,
                 "#ed9b4b",
             )
-            eval_white = _to_white_cp(record.eval_before, record.ply)
+            eval_white = _to_white_cp(record.eval_before, _record_mover(record))
             self.evaluation_bar.set_score(eval_white)
             self.board.set_review_info(
                 evaluation_cp=eval_white,
@@ -831,7 +903,7 @@ class ReviewPage(QWidget):
             self.board.set_best_move(next_record.best_move if next_record is not None else None)
 
             if record is not None:
-                eval_white = _to_white_cp(record.eval_after, record.ply)
+                eval_white = _to_white_cp(record.eval_after, _record_mover(record))
                 self.evaluation_bar.set_score(eval_white)
                 self.board.set_review_info(
                     evaluation_cp=eval_white,
@@ -839,7 +911,9 @@ class ReviewPage(QWidget):
                     eval_loss=record.eval_loss,
                 )
             elif next_record is not None:
-                eval_white = _to_white_cp(next_record.eval_before, next_record.ply)
+                eval_white = _to_white_cp(
+                    next_record.eval_before, _record_mover(next_record)
+                )
                 self.evaluation_bar.set_score(eval_white)
                 self.board.set_review_info()
             else:
@@ -914,6 +988,9 @@ class ReviewPage(QWidget):
             self.board.set_threat_arrows([])
 
     def _request_review_threat(self, fen: str, board: chess.variant.AtomicBoard) -> None:
+        # Phase 10K.2: central shutdown gate — reject new work when shutdown has started.
+        if self._shutting_down:
+            return
         if self.engine_path is None or self._threat_pending_fen == fen:
             return
         threat_fen = self._threat_fen_for(board)
@@ -932,8 +1009,26 @@ class ReviewPage(QWidget):
             with UCIEngine(engine_path) as engine:
                 return engine.analyse(threat_fen, settings, cancel_event)
 
+        worker = None
+
+        def _release_threat_worker() -> None:
+            """Release the worker reference once its search has finished.
+
+            Phase 10K.4: ``is_running()`` must stop reporting a finished search,
+            otherwise the application's drain loop could never complete.  The
+            identity check guarantees a stale callback cannot clear a newer
+            worker that has already replaced it.
+            """
+            nonlocal worker
+            if worker is not None and self._threat_worker is worker:
+                self._threat_worker = None
+
         def done(analysis) -> None:
+            # Phase 10K.2/10K.4: the mandatory cleanup (clearing the pending
+            # marker and releasing the worker) always runs; only the board's UI
+            # update is suppressed once shutdown has started.
             self._threat_pending_fen = ""
+            _release_threat_worker()
             alphas = (210, 145, 95, 65, 45)
             widths = (5.5, 4.6, 4.0, 3.4, 3.0)
             threat_arrows: list[ArrowSpec] = []
@@ -949,13 +1044,19 @@ class ReviewPage(QWidget):
                     )
                 )
             self._threat_cache[fen] = threat_arrows
-            if self.board.board.fen() == fen and self.show_threat.isChecked():
+            if (
+                not self._shutting_down
+                and self.board.board.fen() == fen
+                and self.show_threat.isChecked()
+            ):
                 self.board.set_threat_arrows(threat_arrows)
 
         def failed(_message: str) -> None:
             self._threat_pending_fen = ""
+            _release_threat_worker()
 
-        self._threat_worker = run_async(run, done, failed)
+        worker = run_async(run, done, failed, context=self)
+        self._threat_worker = worker
 
     def _on_arrow_options_changed(self, _checked: bool = False) -> None:
         if self._variation_is_active():
@@ -975,8 +1076,9 @@ class ReviewPage(QWidget):
         # Chess.com games are engine analysis only: never offer classification-based practice.
         self.practice_button.setEnabled(is_error and self._classification_enabled)
 
-        before_white = _to_white_cp(record.eval_before, record.ply)
-        after_white = _to_white_cp(record.eval_after, record.ply)
+        mover = _record_mover(record)
+        before_white = _to_white_cp(record.eval_before, mover)
+        after_white = _to_white_cp(record.eval_after, mover)
         explanation_text = self._explanations_by_ply.get(record.ply, record.explanation)
 
         best_san = record.best_move
@@ -1250,6 +1352,16 @@ class ReviewPage(QWidget):
             Path(path).write_text(export_session(self.session), encoding="utf-8")
         except OSError as exc:
             QMessageBox.warning(self, "Export failed", str(exc))
+
+    def notify_shutdown(self) -> None:
+        """Phase 10K.2: set the shutdown gate so no new workers can be launched."""
+        self._shutting_down = True
+        self.cancel_event.set()
+        self._threat_cancel.set()
+
+    def is_running(self) -> bool:
+        """Return True if a worker is still running."""
+        return self._worker is not None or self._threat_worker is not None
 
     def close(self) -> bool:
         self.cancel_event.set()

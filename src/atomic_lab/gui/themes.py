@@ -37,14 +37,15 @@ class AppPalette:
 
 APP_PALETTES = {
     "dark": AppPalette(
-        background="#171a21",
-        surface="#10131a",
-        surface_alt="#263448",
-        text="#e6eaf0",
-        muted="#97a3b5",
-        border="#344054",
-        accent="#3d83c5",
-        selection="#285a8c",
+        # Atomic Lab brand: deep navy background, pink accent.
+        background="#0d101a",
+        surface="#151a29",
+        surface_alt="#1c2233",
+        text="#f3f4fa",
+        muted="#a3abc0",
+        border="#2d3449",
+        accent="#d94f70",
+        selection="#3a2233",
         good="#62d68a",
         bad="#ff7b72",
     ),
@@ -340,5 +341,124 @@ QSlider::handle:horizontal {{
     height: 14px;
     margin: -4px 0;
     border-radius: 7px;
+}}
+QFrame#Panel {{
+    background-color: {palette.surface};
+    border: 1px solid {palette.border};
+    border-radius: 13px;
+}}
+QLabel#PanelTitle {{
+    color: {palette.text};
+    font-size: 15px;
+    font-weight: 700;
+}}
+QLabel#PageTitle {{
+    color: {palette.text};
+    font-size: 22px;
+    font-weight: 600;
+}}
+QLabel#PageSubtitle {{
+    color: {palette.muted};
+    font-size: 12px;
+}}
+QPushButton#PrimaryButton {{
+    background-color: {resolved_accent};
+    color: #ffffff;
+    border: none;
+    border-radius: 9px;
+    padding: 8px 16px;
+    font-weight: 700;
+}}
+QPushButton#PrimaryButton:hover {{
+    background-color: #ed6385;
+}}
+QPushButton#PrimaryButton:disabled {{
+    background-color: #3a2233;
+    color: #737b8c;
+}}
+QPushButton#SecondaryButton {{
+    background-color: {palette.surface_alt};
+    color: {palette.text};
+    border: 1px solid {palette.border};
+    border-radius: 9px;
+    padding: 7px 14px;
+}}
+QPushButton#SecondaryButton:hover {{
+    border-color: {resolved_accent};
+}}
+QPushButton#SecondaryButton:disabled {{
+    background-color: {palette.surface};
+    color: {palette.muted};
+}}
+QLabel#StatusBadge {{
+    background-color: {palette.surface_alt};
+    color: {palette.text};
+    border: 1px solid {palette.border};
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+QLabel#StatusBadgeGood {{
+    background-color: rgba(98, 214, 138, 22);
+    color: {palette.good};
+    border: 1px solid rgba(98, 214, 138, 60);
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+QLabel#StatusBadgeBad {{
+    background-color: rgba(255, 123, 114, 22);
+    color: {palette.bad};
+    border: 1px solid rgba(255, 123, 114, 60);
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+QLabel#EvalScore {{
+    color: {palette.text};
+    font-size: 28px;
+    font-weight: 750;
+}}
+QLabel#MoveNumber {{
+    color: {palette.muted};
+    font-size: 12px;
+    font-weight: 600;
+}}
+QTabWidget::pane {{
+    border: 1px solid {palette.border};
+    border-radius: 10px;
+    top: -1px;
+}}
+QTabBar::tab {{
+    background: transparent;
+    color: {palette.muted};
+    border: none;
+    padding: 8px 16px;
+    font-weight: 600;
+}}
+QTabBar::tab:selected {{
+    color: {resolved_accent};
+    border-bottom: 2px solid {resolved_accent};
+}}
+QTabBar::tab:hover {{
+    color: {palette.text};
+}}
+QCheckBox {{
+    color: {palette.text};
+    spacing: 8px;
+}}
+QCheckBox::indicator {{
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1px solid {palette.border};
+    background: {palette.surface};
+}}
+QCheckBox::indicator:checked {{
+    background: {resolved_accent};
+    border-color: {resolved_accent};
 }}
 """

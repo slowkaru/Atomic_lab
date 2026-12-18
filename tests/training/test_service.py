@@ -11,7 +11,13 @@ import pytest
 from atomic_lab.domain.analysis import EngineVariation, PositionAnalysis
 from atomic_lab.engine.uci import EngineSettings, UCIEngine
 from atomic_lab.storage.database import Database
-from atomic_lab.storage.repositories import GameRepository, ImportRepository, MoveRepository, QuizRepository
+from atomic_lab.storage.repositories import (
+    GameRepository,
+    ImportRepository,
+    MoveRepository,
+    QuizRepository,
+    puzzle_key_for,
+)
 from atomic_lab.training.service import TrainingService
 
 
@@ -347,3 +353,149 @@ def test_analyze_imported_player_games_identifies_mistakes_and_tracks_recurring(
 
         # Imported game is now marked analyzed so re-running does not duplicate
         assert imports.games_for_player("Alice", unanalyzed_only=True) == []
+
+
+# --------------------------------------------------------------------------- #
+# Phase 1 — grading follows the move's real quality, never a bare match
+# --------------------------------------------------------------------------- #
+
+
+def test_answer_accepts_a_good_move_that_is_not_the_engine_best() -> None:
+    """A Good alternative must be graded correct even though it is not the top move."""
+    with Database(":memory:") as database:
+        database.migrate()
+        add_mistake(database)
+        service = TrainingService(database)
+        quiz = service.generate("mistakes", count=1)[0]
+
+        result = service.answer(quiz.id, "d2d4", classification="good")
+
+    assert result.correct is True
+    assert result.score == 100
+
+
+def test_answer_rejects_only_negative_classifications() -> None:
+    """Inaccuracy / mistake / blunder fail the puzzle regardless of the stored best move."""
+    with Database(":memory:") as database:
+        database.migrate()
+        add_mistake(database)
+        service = TrainingService(database)
+        quiz = service.generate("mistakes", count=1)[0]
+
+        results = {
+            kind: service.answer(quiz.id, "d2d4", classification=kind)
+            for kind in ("inaccuracy", "mistake", "blunder")
+        }
+
+    for kind, result in results.items():
+        assert result.correct is False, kind
+        assert result.score == 0, kind
+
+
+def test_answer_without_classification_falls_back_to_exact_match() -> None:
+    with Database(":memory:") as database:
+        database.migrate()
+        add_mistake(database)
+        service = TrainingService(database)
+        quiz = service.generate("mistakes", count=1)[0]
+
+        assert service.answer(quiz.id, "e2e4").correct is True
+        assert service.answer(quiz.id, "d2d4").correct is False
+
+
+# --------------------------------------------------------------------------- #
+# Phase 2 — persistent completed-quiz tracking
+# --------------------------------------------------------------------------- #
+
+
+def test_completed_quiz_is_excluded_and_survives_reopen(tmp_path: Path) -> None:
+    db_path = tmp_path / "completed.db"
+
+    with Database(db_path) as database:
+        database.migrate()
+        add_mistake(database)
+        service = TrainingService(database)
+        quiz = service.generate("mistakes", count=1)[0]
+        puzzle_key = puzzle_key_for(quiz.position_fen, quiz.played_move)
+        repo = QuizRepository(database)
+
+        # Not yet solved: still offered, not counted as completed.
+        assert repo.is_puzzle_completed(puzzle_key) is False
+        assert [q.id for q in repo.quizzes_for_scope(pending_only=True)] == [quiz.id]
+
+        service.mark_quiz_completed(quiz.id)
+
+        assert repo.is_puzzle_completed(puzzle_key) is True
+        assert repo.quizzes_for_scope(pending_only=True) == []
+        assert [q.id for q in repo.completed_quizzes()] == [quiz.id]
+        # A solved puzzle is never regenerated under a fresh temporary id.
+        assert service.generate("mistakes", count=1) == []
+
+    # Reopen the same database file (as a restarted app would): completion persists.
+    with Database(db_path) as database:
+        database.migrate()
+        repo = QuizRepository(database)
+        assert repo.is_puzzle_completed(puzzle_key) is True
+        assert repo.quizzes_for_scope(pending_only=True) == []
+        assert TrainingService(database).generate("mistakes", count=1) == []
+
+
+def test_mark_completed_marks_every_puzzle_sibling() -> None:
+    """The same puzzle reached via two source moves is marked solved in both rows."""
+    with Database(":memory:") as database:
+        database.migrate()
+        move_a = add_mistake(database)
+        move_b = add_mistake(database)
+        repo = QuizRepository(database)
+        quiz_a = repo.create(
+            mode="mistakes",
+            difficulty="easy",
+            source_move_id=move_a,
+            position_fen=chess.STARTING_FEN,
+            best_move="e2e4",
+            played_move="d2d4",
+            explanation="x",
+        )
+        quiz_b = repo.create(
+            mode="mistakes",
+            difficulty="easy",
+            source_move_id=move_b,
+            position_fen=chess.STARTING_FEN,
+            best_move="e2e4",
+            played_move="d2d4",
+            explanation="x",
+        )
+
+        repo.mark_completed(quiz_a)
+
+        assert repo.get(quiz_a).completed_at is not None
+        assert repo.get(quiz_b).completed_at is not None
+        assert repo.quizzes_for_scope(pending_only=True) == []
+
+
+def test_migration_backfills_completion_without_erasing_progress(tmp_path: Path) -> None:
+    """Re-running migration v7 preserves a solved quiz (correct attempt) as completed."""
+    db_path = tmp_path / "migrate.db"
+
+    with Database(db_path) as database:
+        database.migrate()
+        add_mistake(database)
+        service = TrainingService(database)
+        quiz = service.generate("mistakes", count=1)[0]
+        # Simulate a pre-v7 database: a correct attempt exists but completion was
+        # never persisted, and the version is rolled back so v7 runs again.
+        QuizRepository(database).record_attempt(quiz.id, "e2e4", True, 100, classification="best")
+        database.connection.execute(
+            "UPDATE quizzes SET completed_at = NULL, puzzle_key = NULL WHERE id = ?", (quiz.id,)
+        )
+        database.connection.execute("PRAGMA user_version = 6")
+        database.connection.commit()
+
+    with Database(db_path, _allow_unprotected_upgrade=True) as database:
+        database.migrate()
+        repo = QuizRepository(database)
+        restored = repo.get(quiz.id)
+        assert restored is not None
+        assert restored.puzzle_key == puzzle_key_for(quiz.position_fen, quiz.played_move)
+        assert restored.completed_at is not None
+        assert repo.quizzes_for_scope(pending_only=True) == []

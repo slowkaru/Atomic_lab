@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import os
+import threading
+from contextlib import nullcontext
 from pathlib import Path
 
 import chess
+import chess.engine
 import chess.variant
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QShowEvent
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -14,6 +17,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -21,10 +25,12 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QProgressBar,
+    QProgressDialog,
     QPushButton,
     QScrollArea,
     QSlider,
     QSplitter,
+    QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -35,23 +41,61 @@ from atomic_lab.ai.config import AISettings
 from atomic_lab.ai.credentials import CredentialStore
 from atomic_lab.domain.analysis import MoveAssessment, PositionAnalysis, assess_move
 from atomic_lab.domain.game import GameSession
-from atomic_lab.domain.rules import AtomicRulesError, board_from_fen, score_to_white, terminal_pov_score
+from atomic_lab.domain.rules import (
+    AtomicRulesError,
+    board_from_fen,
+    mover_score_to_white,
+    score_to_white,
+    terminal_pov_score,
+)
 from atomic_lab.domain.variations import VariationTree
 from atomic_lab.engine.service import AnalysisCancelled, AsyncEngineService
-from atomic_lab.engine.uci import EngineError, EngineSettings, UCIEngine
+from atomic_lab.engine.uci import AnalysisCancelled, EngineError, EngineSettings, UCIEngine
 from atomic_lab.gui.board_widget import ArrowSpec, BoardWidget
+from atomic_lab.gui.design_tokens import OBJ_EVAL_SCORE, OBJ_MUTED
+from atomic_lab.gui.eval_graph import EvalPoint, EvaluationGraphWidget
 from atomic_lab.gui.evaluation_bar import EvaluationBar
+from atomic_lab.gui.layout_parts import (
+    OBJ_PANEL,
+    OBJ_PANEL_TITLE,
+    board_column,
+    content_panel,
+    page_header,
+    primary_button,
+    secondary_button,
+    status_badge,
+)
 from atomic_lab.gui.theme import CLASSIFICATION_COLORS
 from atomic_lab.gui.wheel_safe import WheelSafeComboBox, WheelSafeSlider
 from atomic_lab.gui.workers import run_async
 from atomic_lab.review.mistakes import categorize_mistake
-from atomic_lab.review.pgn import PGNError, export_session, format_game_metadata, parse_pgn
-from atomic_lab.review.service import GameReviewService
+from atomic_lab.review.pgn import PGNError, export_session, parse_pgn
+from atomic_lab.review.service import GameReviewService, ReviewResult
 from atomic_lab.storage.database import Database
 from atomic_lab.storage.repositories import ExplanationCache, GameRepository, MoveRepository, SettingsRepository
 
 
+class _StatusLabel(QLabel):
+    """A wrapping status label that mirrors its full text into a tooltip.
+
+    Its host row is given a fixed height so engine notices and evaluation
+    lines cannot resize the board. When a very long message has to be clipped
+    to fit that fixed height, the complete text stays reachable on hover
+    instead of being lost.
+    """
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setToolTip(text)
+
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt override
+        super().setText(text)
+        self.setToolTip(text)
+
+
 class AnalysisPage(QWidget):
+    _game_review_progress = Signal(int, int, int)
+
     def __init__(
         self,
         database: Database,
@@ -75,6 +119,9 @@ class AnalysisPage(QWidget):
         self._manual_moves_go_to_variation = False
         self._updating_variation_combo = False
         self.engine_service = AsyncEngineService(engine_path) if engine_path is not None else None
+        if self.engine_service is not None:
+            service = self.engine_service
+            self.destroyed.connect(lambda _obj=None, service=service: service.close())
         self.coach = self._make_coach()
         self.current_analysis: PositionAnalysis | None = None
         self.current_threat_analysis: PositionAnalysis | None = None
@@ -86,25 +133,81 @@ class AnalysisPage(QWidget):
         self._request = None
         self._request_callback = None
         self._request_fen = ""
+        self._initial_analysis_requested = False
+        self._retry_request = None
         self._preview_board: chess.variant.AtomicBoard | None = None
         # When set, the move list highlights this ply (the move a quiz was
         # generated from) while the board sits on the position just before it.
         self._highlight_ply: int | None = None
         self._workers = []
+        # Phase 10K.2: central shutdown gate.
+        self._shutting_down = False
         # Per-ply move assessments for the loaded game, reusing the same
         # assessment/classification logic as Game Review (assess_move +
         # categorize_mistake). Empty when no loaded game has been classified.
         self._assessments_by_ply: dict[int, MoveAssessment] = {}
+        self._review_explanations_by_ply: dict[int, str] = {}
         self._classify_worker = None
         self._classify_token = 0
+        self._game_review_cancel_event = threading.Event()
+        self._game_review_running = False
+        self._game_review_progress_dialog: QProgressDialog | None = None
+        self._game_review_cancel_button = None
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(75)
         self._poll_timer.timeout.connect(self._poll_analysis)
+        self._arrow_refresh_seconds = int(
+            self.settings_repo.get("analysis.arrow_refresh_seconds", 2)
+        )
+        if self._arrow_refresh_seconds not in (1, 2, 3, 5):
+            self._arrow_refresh_seconds = 2
+        self._auto_depth = self.settings_repo.get("engine.auto_depth", False) is True
+        self._unlimited_search = (
+            self.settings_repo.get("analysis.unlimited_search", False) is True
+        )
+        self._arrow_timer = QTimer(self)
+        self._arrow_timer.setInterval(self._arrow_refresh_seconds * 1000)
+        self._arrow_timer.timeout.connect(self._redraw_live_arrows)
+        self._pending_arrow_refresh = False
+        self._last_partial: PositionAnalysis | None = None
+        # Optional performance instrumentation (set by MainWindow if enabled)
+        self._perf_operation_timer = None
 
         self._build_ui()
         self._refresh_variation_selector()
         self._refresh_board()
-        self._submit_current_analysis()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        if not self._initial_analysis_requested and not self._shutting_down:
+            self._initial_analysis_requested = True
+            self._submit_current_analysis()
+
+    def _apply_status_bar_height(self) -> None:
+        """Reserve a fixed two-line height for the board status / evaluation row.
+
+        The row's height must not follow the text: engine notices and
+        evaluation summaries change length constantly during a search, and a
+        growing row would steal vertical space from the board above it. The
+        stylesheet font is only resolved once the widgets are polished, so this
+        is recomputed whenever the font changes (see :meth:`changeEvent`).
+        """
+        line_height = max(
+            self.board_status.fontMetrics().lineSpacing(),
+            self.eval_label.fontMetrics().lineSpacing(),
+        )
+        height = 2 * line_height
+        if height == self._status_bar_height:
+            return
+        self._status_bar_height = height
+        self.status_bar.setFixedHeight(height)
+        self.board_status.setFixedHeight(height)
+        self.eval_label.setFixedHeight(height)
+
+    def changeEvent(self, event: QEvent) -> None:  # noqa: N802 - Qt override
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._apply_status_bar_height()
 
     def _make_coach(self) -> Coach:
         settings = AISettings(
@@ -124,14 +227,83 @@ class AnalysisPage(QWidget):
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(6)
 
-        # --- Compact top toolbar ---
-        title = QLabel("Atomic Chess Analysis")
-        title.setObjectName("Title")
-        root.addWidget(title)
+        # --- Page header ----------------------------------------------------
+        header, header_layout = page_header(
+            "Atomic Chess Analysis",
+            "Position analysis with Fairy-Stockfish",
+        )
+        # Compact secondary status area: the engine / rules badges sit at the
+        # right of the header so the toolbar below keeps only actionable
+        # controls. Both badges stay visible at every window size.
+        self.engine_badge = status_badge("Fairy-Stockfish", "good")
+        self.atomic_mode_badge = status_badge("Atomic Mode", "good")
+        header_layout.addWidget(self.engine_badge)
+        header_layout.addWidget(self.atomic_mode_badge)
+        root.addWidget(header)
 
-        # Toolbar controls sit toward the upper-right; the title keeps the left edge.
-        toolbar = QHBoxLayout()
-        toolbar.setSpacing(6)
+        # --- Primary analysis toolbar --------------------------------------
+        # Compact control strip: Load Position, PGN, Depth, MultiPV, Start/Stop.
+        toolbar = QFrame()
+        toolbar.setObjectName(OBJ_PANEL)
+        toolbar_layout = QHBoxLayout(toolbar)
+        toolbar_layout.setContentsMargins(10, 8, 10, 8)
+        toolbar_layout.setSpacing(8)
+
+        self.load_position_button = secondary_button("Load Position")
+        self.pgn_button = secondary_button("PGN")
+        toolbar_layout.addWidget(self.load_position_button)
+        toolbar_layout.addWidget(self.pgn_button)
+
+        # The busy indicator is a slim bar inside the (fixed-height) toolbar
+        # rather than its own row. A widget that appears and disappears in the
+        # vertical stack just above the board used to hand ~33px back and forth
+        # to the splitter on every search — that is exactly what made the board
+        # shrink and then spring back while the engine worked. The toolbar's
+        # height is fixed by its buttons, and the bar sits ahead of the flexible
+        # spacer, so toggling it can move neither the board nor other controls.
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setFixedHeight(8)
+        self.progress.setMinimumWidth(56)
+        self.progress.setMaximumWidth(140)
+        self.progress.hide()
+        toolbar_layout.addWidget(self.progress)
+        self.retry_analysis_button = secondary_button("Retry Analysis")
+        self.retry_analysis_button.hide()
+        self.retry_analysis_button.clicked.connect(self._retry_analysis)
+        toolbar_layout.addWidget(self.retry_analysis_button)
+
+        toolbar_layout.addStretch(1)
+
+        # Depth & MultiPV dropdowns keep the toolbar compact while the full
+        # sliders remain available in the Info tab.
+        self.depth_combo = WheelSafeComboBox()
+        self.depth_combo.addItem("Auto")
+        self.depth_combo.addItems([str(d) for d in range(1, 31)])
+        self.multipv_combo = WheelSafeComboBox()
+        self.multipv_combo.addItems([str(m) for m in range(1, 11)])
+        toolbar_layout.addWidget(QLabel("Depth"))
+        toolbar_layout.addWidget(self.depth_combo)
+        toolbar_layout.addWidget(QLabel("MultiPV"))
+        toolbar_layout.addWidget(self.multipv_combo)
+
+        self.analyse_button = primary_button("▶ Start Analysis")
+        self.analyse_button.setText("Review Game")
+        self.analyse_button.setToolTip(
+            "Analyze every move in the loaded game and populate the evaluation graph."
+        )
+        self.stop_button = secondary_button("■ Stop")
+        self.stop_button.setEnabled(False)
+        toolbar_layout.addWidget(self.analyse_button)
+        toolbar_layout.addWidget(self.stop_button)
+
+        root.addWidget(toolbar)
+
+        # --- Secondary toolbar: game / edit controls -----------------------
+        # Short enough to stay readable at the minimum window width; the
+        # playback toggles live in the scrollable sidebar below.
+        play_row = QHBoxLayout()
+        play_row.setSpacing(8)
         self.new_button = QPushButton("New")
         self.import_button = QPushButton("Import")
         self.export_button = QPushButton("Export PGN")
@@ -139,55 +311,25 @@ class AnalysisPage(QWidget):
         self.redo_button = QPushButton("Redo")
         self.restart_button = QPushButton("Restart")
         self.flip_button = QPushButton("Flip")
-        toolbar.addStretch(1)
-        for widget in (
-            self.new_button,
-            self.import_button,
-            self.export_button,
-            self.undo_button,
-            self.redo_button,
-            self.restart_button,
-            self.flip_button,
+        for w in (
+            self.new_button, self.import_button, self.export_button,
+            self.undo_button, self.redo_button, self.restart_button, self.flip_button,
         ):
-            widget.setMinimumWidth(0)
-            toolbar.addWidget(widget)
-        root.addLayout(toolbar)
-
-        play_row = QHBoxLayout()
-        play_row.setSpacing(8)
-        self.play_as = WheelSafeComboBox()
-        self.play_as.addItems(["Both players", "White", "Black"])
-        self.play_vs_computer = QCheckBox("Play vs Computer")
+            w.setMinimumWidth(0)
+            play_row.addWidget(w)
+        play_row.addStretch(1)
         self.hint_button = QPushButton("Hint")
         self.engine_move_button = QPushButton("Engine move")
-        self.show_variation_arrows = QCheckBox("Variation arrows")
-        self.show_variation_arrows.setChecked(True)
-        self.show_threat = QCheckBox("Show threat")
-        self.show_threat.setChecked(False)
-        play_row.addStretch(1)
-        play_row.addWidget(QLabel("Play as"))
-        play_row.addWidget(self.play_as)
-        play_row.addWidget(self.play_vs_computer)
         play_row.addWidget(self.hint_button)
         play_row.addWidget(self.engine_move_button)
-        play_row.addWidget(self.show_variation_arrows)
-        play_row.addWidget(self.show_threat)
         root.addLayout(play_row)
 
-        self.game_info_label = QLabel("")
-        self.game_info_label.setObjectName("Muted")
-        self.game_info_label.hide()
-        root.addWidget(self.game_info_label)
-
-        # --- Main workspace: board (left) + analysis sidebar (right) ---
+        # --- Main workspace: board (left) + analysis sidebar (right) --------
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
 
-        # Left: dedicated board container. Nothing else shares the board's space.
-        left = QWidget()
-        left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.setSpacing(6)
+        # Left: dedicated board container.
+        left, left_layout = board_column()
 
         board_row = QHBoxLayout()
         board_row.setSpacing(6)
@@ -197,43 +339,50 @@ class AnalysisPage(QWidget):
         board_row.addWidget(self.board_widget, 1)
         left_layout.addLayout(board_row, 1)
 
-        # Position info lives in its own row beneath the board, never overlapping it.
-        status_row = QHBoxLayout()
-        status_row.setSpacing(12)
-        self.board_status = QLabel("White to move")
+        # The status / evaluation line is hosted in a fixed-height bar. Engine
+        # notices ("Analyzing…") and evaluation summaries change length while a
+        # search runs; if the row were free to grow, the board above it would
+        # shrink and only spring back once the text settled. Reserving two text
+        # lines keeps the board steady. The labels still wrap and keep their
+        # whole message in a tooltip, so nothing is lost when a longer notice
+        # is clipped to the reserved height.
+        self.board_status = _StatusLabel("White to move")
         self.board_status.setObjectName("SectionTitle")
-        self.eval_label = QLabel("Evaluation: —")
-        self.eval_label.setObjectName("Muted")
+        self.board_status.setWordWrap(True)
+        self.eval_label = _StatusLabel("Evaluation: —")
+        self.eval_label.setObjectName(OBJ_MUTED)
+        self.eval_label.setWordWrap(True)
+        self.status_bar = QWidget()
+        status_row = QHBoxLayout(self.status_bar)
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.setSpacing(12)
         status_row.addWidget(self.board_status)
         status_row.addWidget(self.eval_label, 1)
-        left_layout.addLayout(status_row)
+        self._status_bar_height = 0
+        self._apply_status_bar_height()
+        left_layout.addWidget(self.status_bar)
 
         splitter.addWidget(left)
 
-        # Right: independently scrollable analysis sidebar. A minimum width keeps
-        # every engine control usable instead of letting the splitter crush it.
+        # Right: scrollable sidebar with panels.
         sidebar_scroll = QScrollArea()
         sidebar_scroll.setWidgetResizable(True)
         sidebar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         sidebar_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        sidebar_scroll.setMinimumWidth(300)
+        sidebar_scroll.setMinimumWidth(320)
         self.sidebar_scroll = sidebar_scroll
         right = QWidget()
         right_layout = QVBoxLayout(right)
-        right_layout.setContentsMargins(8, 8, 8, 8)
+        right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(8)
+        self.sidebar_layout = right_layout
 
-        # Engine controls
-        controls_title = QLabel("Engine controls")
-        controls_title.setObjectName("SectionTitle")
-        right_layout.addWidget(controls_title)
+        # Engine settings shared by toolbar combos and Info-tab sliders.
         self._time_steps_ms = [200, 500, 1000, 1500, 2000, 3000, 5000, 10000, 15000, 30000, 60000]
         self._hash_steps_mb = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
         self._max_threads = max(16, min(64, os.cpu_count() or 16))
         defaults = self._engine_settings()
 
-        form = QFormLayout()
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
         self.time_slider, self.time_value_label, time_row = self._make_slider(
             0, len(self._time_steps_ms) - 1,
             min(range(len(self._time_steps_ms)), key=lambda i: abs(self._time_steps_ms[i] - defaults.movetime_ms)),
@@ -251,6 +400,82 @@ class AnalysisPage(QWidget):
         self.depth_slider, self.depth_value_label, depth_row = self._make_slider(
             1, 30, min(defaults.depth, 30)
         )
+
+        # --- Tabbed analysis panel: Evaluation / Lines / Info ---------------
+        self.right_tabs = QTabWidget()
+        self.right_tabs.setDocumentMode(True)
+
+        # Evaluation tab ----------------------------------------------------
+        eval_tab = QWidget()
+        eval_layout = QVBoxLayout(eval_tab)
+        eval_layout.setContentsMargins(8, 8, 8, 8)
+        eval_layout.setSpacing(8)
+        eval_score_row = QHBoxLayout()
+        eval_score_row.setSpacing(8)
+        self.eval_score_label = QLabel("—")
+        self.eval_score_label.setObjectName(OBJ_EVAL_SCORE)
+        self.eval_perspective_label = QLabel("White perspective")
+        self.eval_perspective_label.setObjectName(OBJ_MUTED)
+        eval_score_row.addWidget(self.eval_score_label)
+        eval_score_row.addStretch(1)
+        eval_score_row.addWidget(self.eval_perspective_label)
+        eval_layout.addLayout(eval_score_row)
+        self.eval_graph = EvaluationGraphWidget()
+        self.eval_graph.setMinimumHeight(120)
+        eval_layout.addWidget(self.eval_graph)
+        self.right_tabs.addTab(eval_tab, "Evaluation")
+
+        # Lines tab ---------------------------------------------------------
+        lines_tab = QWidget()
+        lines_layout = QVBoxLayout(lines_tab)
+        lines_layout.setContentsMargins(8, 8, 8, 8)
+        lines_layout.setSpacing(8)
+        self.lines_depth_label = QLabel("")
+        self.lines_depth_label.setObjectName(OBJ_MUTED)
+        lines_layout.addWidget(self.lines_depth_label)
+        self.variations = QListWidget()
+        self.variations.setMinimumHeight(160)
+        lines_layout.addWidget(self.variations, 1)
+        self.return_button = QPushButton("Return to live position")
+        self.return_button.setEnabled(False)
+        lines_layout.addWidget(self.return_button)
+        self.right_tabs.addTab(lines_tab, "Lines")
+
+        # Info tab: engine output + advanced settings -----------------------
+        info_tab = QWidget()
+        info_layout = QVBoxLayout(info_tab)
+        info_layout.setContentsMargins(8, 8, 8, 8)
+        info_layout.setSpacing(10)
+
+        info_grid = QFormLayout()
+        info_grid.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        info_grid.setSpacing(6)
+        self.engine_status_label = QLabel("Idle")
+        self.depth_info_label = QLabel("—")
+        self.seldepth_info_label = QLabel("—")
+        self.nodes_info_label = QLabel("—")
+        self.nps_info_label = QLabel("—")
+        self.time_info_label = QLabel("—")
+        for label, widget in (
+            ("Status", self.engine_status_label),
+            ("Depth", self.depth_info_label),
+            ("Selective depth", self.seldepth_info_label),
+            ("Nodes", self.nodes_info_label),
+            ("NPS", self.nps_info_label),
+            ("Time", self.time_info_label),
+        ):
+            widget.setObjectName(OBJ_MUTED)
+            info_grid.addRow(label, widget)
+        info_layout.addLayout(info_grid)
+
+        advanced_title = QLabel("Advanced engine settings")
+        advanced_title.setObjectName(OBJ_PANEL_TITLE)
+        info_layout.addWidget(advanced_title)
+        advanced_form = QFormLayout()
+        advanced_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        self.unlimited_search = QCheckBox("No time limit (stop manually)")
+        self.unlimited_search.setChecked(self._unlimited_search)
+        self.unlimited_search.toggled.connect(self._on_unlimited_search_toggled)
         for label, row_widget in (
             ("Search time", time_row),
             ("Multiple lines", multipv_row),
@@ -258,105 +483,144 @@ class AnalysisPage(QWidget):
             ("Memory", hash_row),
             ("Depth", depth_row),
         ):
-            form.addRow(label, row_widget)
-        right_layout.addLayout(form)
-        self._sync_slider_labels()
+            advanced_form.addRow(label, row_widget)
+        advanced_form.addRow("Time limit", self.unlimited_search)
+        info_layout.addLayout(advanced_form)
+        info_layout.addStretch(1)
+        self.right_tabs.addTab(info_tab, "Info")
 
-        engine_buttons = QHBoxLayout()
-        self.analyse_button = QPushButton("Analyze position")
-        self.stop_button = QPushButton("Stop")
-        self.stop_button.setEnabled(False)
-        engine_buttons.addWidget(self.analyse_button)
-        engine_buttons.addWidget(self.stop_button)
-        right_layout.addLayout(engine_buttons)
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 0)
-        self.progress.hide()
-        right_layout.addWidget(self.progress)
+        right_layout.addWidget(self.right_tabs)
 
-        # Engine variations
-        variations_title = QLabel("Engine variations")
-        variations_title.setObjectName("SectionTitle")
-        right_layout.addWidget(variations_title)
-        self.variations = QListWidget()
-        self.variations.setMinimumHeight(140)
-        right_layout.addWidget(self.variations, 1)
-        self.return_button = QPushButton("Return to live position")
-        self.return_button.setEnabled(False)
-        right_layout.addWidget(self.return_button)
-
-        # Move explanation
-        explanation_title = QLabel("Move explanation")
-        explanation_title.setObjectName("SectionTitle")
-        right_layout.addWidget(explanation_title)
-        self.explanation_source = QLabel("No move analyzed yet")
-        self.explanation_source.setObjectName("Muted")
-        right_layout.addWidget(self.explanation_source)
-        self.explanation = QTextEdit()
-        self.explanation.setReadOnly(True)
-        self.explanation.setMinimumHeight(120)
-        right_layout.addWidget(self.explanation, 1)
-
-        # FEN / PGN controls
-        fen_title = QLabel("FEN")
-        fen_title.setObjectName("SectionTitle")
-        right_layout.addWidget(fen_title)
-        fen_row = QHBoxLayout()
-        self.fen_edit = QLineEdit()
-        self.fen_edit.setText(self.session.fen())
-        self.load_fen_button = QPushButton("Load FEN")
-        fen_row.addWidget(self.fen_edit, 1)
-        fen_row.addWidget(self.load_fen_button)
-        right_layout.addLayout(fen_row)
-
-        pgn_title = QLabel("Import game from text (Chess.com PGN4 or Lichess PGN)")
-        pgn_title.setObjectName("SectionTitle")
-        pgn_row = QHBoxLayout()
-        self.load_pgn_button = QPushButton("Load PGN")
-        pgn_row.addStretch(1)
-        pgn_row.addWidget(self.load_pgn_button)
-        right_layout.addWidget(pgn_title)
-        right_layout.addLayout(pgn_row)
-        self.pgn_edit = QTextEdit()
-        self.pgn_edit.setPlaceholderText(
-            "Paste a Chess.com (PGN4) or Lichess Atomic PGN here, then click 'Load PGN'."
+        # --- Playback panel -------------------------------------------------
+        # Board-interaction controls live in the scrollable sidebar (alongside
+        # the other control panels) so they can never be clipped at narrow
+        # window widths. All controls keep their original behaviour.
+        playback_panel, playback_layout = content_panel("Playback")
+        self.playback_panel = playback_panel
+        play_as_row = QHBoxLayout()
+        play_as_row.setSpacing(8)
+        play_as_row.addWidget(QLabel("Play as"))
+        self.play_as = WheelSafeComboBox()
+        self.play_as.addItems(["Both players", "White", "Black"])
+        play_as_row.addWidget(self.play_as, 1)
+        playback_layout.addLayout(play_as_row)
+        self.play_vs_computer = QCheckBox("Play vs Computer")
+        playback_layout.addWidget(self.play_vs_computer)
+        self.show_variation_arrows = QCheckBox("Variation arrows")
+        self.show_variation_arrows.setChecked(True)
+        playback_layout.addWidget(self.show_variation_arrows)
+        arrow_refresh_row = QHBoxLayout()
+        arrow_refresh_row.setSpacing(8)
+        arrow_refresh_row.addWidget(QLabel("Arrow refresh"))
+        self.arrow_refresh_combo = WheelSafeComboBox()
+        for seconds in (1, 2, 3, 5):
+            self.arrow_refresh_combo.addItem(f"{seconds} s", seconds)
+        self.arrow_refresh_combo.setCurrentIndex(
+            (1, 2, 3, 5).index(self._arrow_refresh_seconds)
         )
-        self.pgn_edit.setMinimumHeight(70)
-        right_layout.addWidget(self.pgn_edit)
+        arrow_refresh_row.addWidget(self.arrow_refresh_combo, 1)
+        playback_layout.addLayout(arrow_refresh_row)
+        self.show_threat = QCheckBox("Show threat")
+        self.show_threat.setChecked(False)
+        playback_layout.addWidget(self.show_threat)
 
-        # Move history
-        history_title = QLabel("Move history")
-        history_title.setObjectName("SectionTitle")
-        right_layout.addWidget(history_title)
+        # --- Game Info panel ------------------------------------------------
+        # Keep available metadata at the top of the scrollable analysis sidebar.
+        self.game_info_panel, self.game_info_layout = content_panel("Game Info")
+        self.game_info_grid = QFormLayout()
+        self.game_info_grid.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        self.game_info_grid.setSpacing(4)
+        self.info_white = QLabel("")
+        self.game_info_label = self.info_white
+        self.info_black = QLabel("")
+        self.info_result = QLabel("")
+        self.info_date = QLabel("")
+        self.info_platform = QLabel("")
+        self.info_time_control = QLabel("")
+        self.info_variant = QLabel("")
+        for label, widget in (
+            ("White", self.info_white),
+            ("Black", self.info_black),
+            ("Result", self.info_result),
+            ("Date", self.info_date),
+            ("Platform", self.info_platform),
+            ("Time", self.info_time_control),
+            ("Variant", self.info_variant),
+        ):
+            widget.setObjectName(OBJ_MUTED)
+            self.game_info_grid.addRow(label, widget)
+        self.game_info_layout.addLayout(self.game_info_grid)
+        right_layout.insertWidget(0, self.game_info_panel)
+        self._populate_game_info({})
+
+        # --- Move history panel --------------------------------------------
+        history_panel, history_layout = content_panel("Move History")
         self.history = QListWidget()
-        self.history.setMinimumHeight(110)
-        right_layout.addWidget(self.history, 1)
+        self.history.setMinimumHeight(120)
+        history_layout.addWidget(self.history, 1)
+        right_layout.addWidget(history_panel)
 
-        # Manual variations: user-created branches layered over the imported
-        # game. The original line is never overwritten; each branch owns its own
-        # move history seeded from the mainline position it started at.
-        manual_title = QLabel("Manual variations")
-        manual_title.setObjectName("SectionTitle")
-        right_layout.addWidget(manual_title)
+        # --- Manual variations panel ---------------------------------------
+        var_panel, var_layout = content_panel("Manual Variations")
         manual_row = QHBoxLayout()
         self.variation_selector = WheelSafeComboBox()
         self.variation_selector.addItem("Main line")
         self.new_variation_button = QPushButton("New variation from here")
         manual_row.addWidget(self.variation_selector, 1)
         manual_row.addWidget(self.new_variation_button)
-        right_layout.addLayout(manual_row)
+        var_layout.addLayout(manual_row)
         self.variation_status = QLabel("Viewing: Main line")
-        self.variation_status.setObjectName("Muted")
-        right_layout.addWidget(self.variation_status)
+        self.variation_status.setObjectName(OBJ_MUTED)
+        var_layout.addWidget(self.variation_status)
+        right_layout.addWidget(var_panel)
 
+        # --- FEN / PGN panel -----------------------------------------------
+        io_panel, io_layout = content_panel("Position & PGN")
+        fen_row = QHBoxLayout()
+        self.fen_edit = QLineEdit()
+        self.fen_edit.setText(self.session.fen())
+        self.load_fen_button = QPushButton("Load FEN")
+        fen_row.addWidget(self.fen_edit, 1)
+        fen_row.addWidget(self.load_fen_button)
+        io_layout.addLayout(fen_row)
+        self.pgn_edit = QTextEdit()
+        self.pgn_edit.setPlaceholderText(
+            "Paste a Chess.com (PGN4) or Lichess Atomic PGN here, then click 'Load PGN'."
+        )
+        self.pgn_edit.setMinimumHeight(70)
+        io_layout.addWidget(self.pgn_edit)
+        self.load_pgn_button = QPushButton("Load PGN")
+        io_layout.addWidget(self.load_pgn_button, 0, Qt.AlignmentFlag.AlignRight)
+        right_layout.addWidget(io_panel)
+
+        # --- Explanation panel ---------------------------------------------
+        expl_panel, expl_layout = content_panel("Move Explanation")
+        self.explanation_panel = expl_panel
+        self.explanation_source = QLabel("No move analyzed yet")
+        self.explanation_source.setObjectName(OBJ_MUTED)
+        expl_layout.addWidget(self.explanation_source)
+        self.explanation = QTextEdit()
+        self.explanation.setReadOnly(True)
+        self.explanation.setMinimumHeight(100)
+        expl_layout.addWidget(self.explanation, 1)
+        eval_layout.addWidget(expl_panel)
+        eval_layout.addStretch(1)
+
+        right_layout.addWidget(playback_panel)
         right_layout.addStretch(1)
         sidebar_scroll.setWidget(right)
         splitter.addWidget(sidebar_scroll)
         splitter.setStretchFactor(0, 4)
         splitter.setStretchFactor(1, 2)
-        splitter.setSizes([720, 400])
+        splitter.setSizes([740, 420])
         root.addWidget(splitter, 1)
 
+        # Sync combos with slider defaults.
+        self._sync_slider_labels()
+
+        # --- Signal connections --------------------------------------------
+        self.load_position_button.clicked.connect(self._load_position_dialog)
+        self.pgn_button.clicked.connect(self._import_pgn)
         self.new_button.clicked.connect(self._new_game)
         self.import_button.clicked.connect(self._import_pgn)
         self.export_button.clicked.connect(self._export_pgn)
@@ -366,7 +630,8 @@ class AnalysisPage(QWidget):
         self.flip_button.clicked.connect(self._flip)
         self.load_fen_button.clicked.connect(self._load_fen)
         self.load_pgn_button.clicked.connect(self._load_pasted_pgn)
-        self.analyse_button.clicked.connect(self._submit_current_analysis)
+        self.analyse_button.clicked.connect(self._start_full_game_review)
+        self._game_review_progress.connect(self._update_game_review_progress)
         self.stop_button.clicked.connect(self._stop_analysis)
         self.engine_move_button.clicked.connect(self._play_engine_move)
         self.return_button.clicked.connect(self._return_to_live)
@@ -380,6 +645,10 @@ class AnalysisPage(QWidget):
         self.hint_button.clicked.connect(self._show_hint)
         self.show_variation_arrows.toggled.connect(self._on_arrow_options_changed)
         self.show_threat.toggled.connect(self._on_threat_toggled)
+        self.depth_combo.currentIndexChanged.connect(self._on_depth_combo_changed)
+        self.multipv_combo.currentIndexChanged.connect(self._on_multipv_combo_changed)
+        self.arrow_refresh_combo.currentIndexChanged.connect(self._on_arrow_refresh_changed)
+        self.eval_graph.ply_selected.connect(self._on_eval_graph_ply_selected)
         for slider in (
             self.time_slider,
             self.multipv_slider,
@@ -412,11 +681,59 @@ class AnalysisPage(QWidget):
         self.threads_value_label.setText(f"{self.threads_slider.value()} / {self._max_threads}")
         self.hash_value_label.setText(f"{self._hash_steps_mb[self.hash_slider.value()]}MB")
         self.depth_value_label.setText(str(self.depth_slider.value()))
+        # Keep the toolbar combos in sync with the sliders (no signal loop).
+        self.depth_combo.blockSignals(True)
+        self.depth_combo.setCurrentIndex(
+            0 if self._auto_depth else self.depth_slider.value()
+        )
+        self.depth_combo.blockSignals(False)
+        self.multipv_combo.blockSignals(True)
+        self.multipv_combo.setCurrentIndex(self.multipv_slider.value() - 1)
+        self.multipv_combo.blockSignals(False)
+
+    def _on_depth_combo_changed(self, index: int) -> None:
+        if index == 0:
+            self._auto_depth = True
+            self.settings_repo.set("engine.auto_depth", True)
+            self._submit_current_analysis()
+            return
+        self._auto_depth = False
+        self.settings_repo.set("engine.auto_depth", False)
+        self.depth_slider.setValue(index)
+        self._on_engine_slider_committed()
+
+    def _on_multipv_combo_changed(self, index: int) -> None:
+        self.multipv_slider.setValue(index + 1)
+        self._on_engine_slider_committed()
+
+    def _on_arrow_refresh_changed(self, _index: int) -> None:
+        seconds = self.arrow_refresh_combo.currentData()
+        if seconds not in (1, 2, 3, 5):
+            return
+        self._arrow_refresh_seconds = int(seconds)
+        self.settings_repo.set("analysis.arrow_refresh_seconds", self._arrow_refresh_seconds)
+        self._arrow_timer.setInterval(self._arrow_refresh_seconds * 1000)
+
+    def _on_unlimited_search_toggled(self, checked: bool) -> None:
+        self._unlimited_search = checked
+        self.settings_repo.set("analysis.unlimited_search", checked)
+        self._on_engine_slider_committed()
+
+    def _load_position_dialog(self) -> None:
+        """Open the FEN entry inline by scrolling to the Position & PGN panel."""
+        self.sidebar_scroll.ensureWidgetVisible(self.fen_edit)
+        self.fen_edit.setFocus()
+        self.fen_edit.selectAll()
 
     def _on_engine_slider_committed(self) -> None:
+        if self.sender() is self.depth_slider:
+            self._auto_depth = False
+            self._sync_slider_labels()
         settings = self._controls_settings()
         self.settings_repo.set("engine.depth", settings.depth)
-        self.settings_repo.set("engine.movetime_ms", settings.movetime_ms)
+        self.settings_repo.set("engine.auto_depth", self._auto_depth)
+        if settings.movetime_ms is not None:
+            self.settings_repo.set("engine.movetime_ms", settings.movetime_ms)
         self.settings_repo.set("engine.threads", settings.threads)
         self.settings_repo.set("engine.hash_mb", settings.hash_mb)
         self.settings_repo.set("engine.multipv", settings.multipv)
@@ -429,15 +746,21 @@ class AnalysisPage(QWidget):
             threads=int(self.settings_repo.get("engine.threads", 1)),
             hash_mb=int(self.settings_repo.get("engine.hash_mb", 16)),
             multipv=int(self.settings_repo.get("engine.multipv", 3)),
+            auto_depth=self._auto_depth,
         )
 
     def _controls_settings(self) -> EngineSettings:
         return EngineSettings(
             depth=self.depth_slider.value(),
-            movetime_ms=self._time_steps_ms[self.time_slider.value()],
+            movetime_ms=(
+                None
+                if self._unlimited_search
+                else self._time_steps_ms[self.time_slider.value()]
+            ),
             threads=self.threads_slider.value(),
             hash_mb=self._hash_steps_mb[self.hash_slider.value()],
             multipv=self.multipv_slider.value(),
+            auto_depth=self._auto_depth,
         )
 
     def _history_entry(self, record) -> tuple[str, str | None]:
@@ -482,10 +805,13 @@ class AnalysisPage(QWidget):
                 self._highlight_ply = None
         self.history.setCurrentRow(highlight_ply - 1)
         self.history.blockSignals(False)
+        if self.eval_graph.points:
+            self.eval_graph.set_current_ply(self.session.ply)
         self.undo_button.setEnabled(self.session.can_undo)
         self.redo_button.setEnabled(self.session.can_redo)
         self._update_turn_status()
         self._refresh_variation_selector()
+        self._show_review_explanation(self.session.ply)
 
     # -- manual variations -------------------------------------------------
     def _sync_session_from_tree(self) -> None:
@@ -548,7 +874,9 @@ class AnalysisPage(QWidget):
         self._hint_level = 0
         self.board_widget.set_hint_square(None)
         self._refresh_board()
-        self._submit_current_analysis()
+        if self.session is self._mainline_session:
+            self._show_review_evaluation(self.session.ply)
+        self._submit_current_analysis(clear_eval=False)
 
     def _update_turn_status(self) -> None:
         board = self.session.board
@@ -557,9 +885,9 @@ class AnalysisPage(QWidget):
         else:
             self.board_status.setText(f"{'White' if board.turn else 'Black'} to move")
         selected = self.play_as.currentIndex()
-        human_turn = selected == 0 or (selected == 1 and board.turn == chess.WHITE) or (
-            selected == 2 and board.turn == chess.BLACK
-        )
+        human_turn = not self.play_vs_computer.isChecked() or selected == 0 or (
+            selected == 1 and board.turn == chess.WHITE
+        ) or (selected == 2 and board.turn == chess.BLACK)
         self.board_widget.set_interactive(human_turn and self._preview_board is None and not board.is_game_over())
 
     def _play_as_changed(self) -> None:
@@ -591,6 +919,9 @@ class AnalysisPage(QWidget):
         return False
 
     def _maybe_trigger_computer_move(self) -> None:
+        # Phase 10K.4: never schedule a deferred follow-up move during shutdown.
+        if self._shutting_down:
+            return
         if not self._is_computer_turn():
             return
         if self.current_analysis is not None and self.current_analysis.fen == self.session.fen() and self.current_analysis.variations:
@@ -641,7 +972,8 @@ class AnalysisPage(QWidget):
         self.current_threat_analysis = None
         self._threat_for_fen = ""
         self._game_headers = {}
-        self.game_info_label.hide()
+        self._populate_game_info({})
+        self._reset_info_labels()
         self._preview_board = None
         self.return_button.setEnabled(False)
         self.explanation.clear()
@@ -660,7 +992,8 @@ class AnalysisPage(QWidget):
         self.current_threat_analysis = None
         self._threat_for_fen = ""
         self._game_headers = {}
-        self.game_info_label.hide()
+        self._populate_game_info({})
+        self._reset_info_labels()
         self._refresh_board()
         self._submit_current_analysis()
 
@@ -678,7 +1011,8 @@ class AnalysisPage(QWidget):
         self.current_threat_analysis = None
         self._threat_for_fen = ""
         self._game_headers = {}
-        self.game_info_label.hide()
+        self._populate_game_info({})
+        self._reset_info_labels()
         self._refresh_board()
         self._submit_current_analysis()
 
@@ -697,7 +1031,8 @@ class AnalysisPage(QWidget):
         self.current_threat_analysis = None
         self._threat_for_fen = ""
         self._game_headers = {}
-        self.game_info_label.hide()
+        self._populate_game_info({})
+        self._reset_info_labels()
         self.explanation.clear()
         self.explanation_source.setText("No move analyzed yet")
         if orientation is not None:
@@ -713,17 +1048,22 @@ class AnalysisPage(QWidget):
         *,
         headers: dict[str, str] | None = None,
         navigate_to_ply: int | None = None,
+        navigate_to_position: int | None = None,
     ) -> None:
         """Load a PGN (Lichess or Chess.com) into Analysis mode and display metadata.
 
         When ``navigate_to_ply`` is given, the board is placed on the position
         just *before* that move (the quiz position) and the move list highlights
-        the move itself. The complete game (start position and full mainline) is
+        the move itself. ``navigate_to_position`` places the board after exactly
+        that many mainline moves. The complete game and full mainline are
         preserved either way; only the viewing cursor moves.
         """
+        if navigate_to_ply is not None and navigate_to_position is not None:
+            raise ValueError("Choose either a move ply or a position ply, not both.")
         parsed = parse_pgn(pgn_text)
         self.pgn_edit.setPlainText(pgn_text)
         self._stop_analysis()
+        self._clear_assessments()
         self._preview_board = None
         self.return_button.setEnabled(False)
         self.session = parsed.session
@@ -739,39 +1079,165 @@ class AnalysisPage(QWidget):
                 if value and not merged_headers.get(key):
                     merged_headers[key] = value
         self._game_headers = merged_headers
-        self.game_info_label.setText(format_game_metadata(merged_headers))
-        self.game_info_label.show()
+        self._populate_game_info(merged_headers)
         self._highlight_ply = None
-        if navigate_to_ply is not None:
+        if navigate_to_position is not None:
+            position_ply = max(0, min(self.session.move_count, navigate_to_position))
+            self.session.go_to_ply(position_ply)
+        elif navigate_to_ply is not None:
             ply = max(0, min(self.session.move_count, navigate_to_ply))
             if ply > 0:
                 self.session.go_to_ply(ply - 1)
                 self._highlight_ply = ply
         self._refresh_board()
         self._submit_current_analysis()
-        self._start_loaded_game_classification()
 
     def _clear_assessments(self) -> None:
-        """Drop any loaded-game classifications and invalidate pending work."""
+        """Drop stale game-review data and cancel work tied to the previous game."""
+        self._game_review_cancel_event.set()
         self._classify_token += 1
         self._assessments_by_ply = {}
         self._classify_worker = None
+        self._game_review_running = False
+        self.analyse_button.setEnabled(self.engine_service is not None)
+        self._close_game_review_progress()
+        self.eval_graph.set_points([])
+        self._review_explanations_by_ply = {}
+        self.explanation.clear()
+        self.explanation_source.setText("No move analyzed yet")
 
-    def _start_loaded_game_classification(self) -> None:
-        """Classify every move of the loaded game for the Analysis move list.
-
-        Reuses Game Review's exact assessment/classification pipeline
-        (``GameReviewService`` -> ``assess_move`` + ``categorize_mistake``) so
-        Lichess and Chess.com games are classified identically. Runs in the
-        background with an offline coach (classifications only, no LLM calls)
-        and persists the move analyses so qualifying mistakes remain available
-        to the training system. Incomplete analyses are not fabricated.
-        """
-        self._clear_assessments()
-        if self.engine_path is None or not self.session.records:
+    def _close_game_review_progress(self) -> None:
+        dialog = self._game_review_progress_dialog
+        self._game_review_progress_dialog = None
+        if dialog is None:
             return
+        try:
+            dialog.canceled.disconnect(self._game_review_cancel_event.set)
+        except (RuntimeError, TypeError):
+            pass
+        if self._game_review_cancel_button is not None:
+            try:
+                self._game_review_cancel_button.clicked.disconnect(
+                    self._game_review_cancel_event.set
+                )
+            except (RuntimeError, TypeError):
+                pass
+            self._game_review_cancel_button = None
+        dialog.reset()
+        dialog.close()
+
+    def _reset_info_labels(self) -> None:
+        """Clear engine/game info labels back to their idle state."""
+        self.eval_score_label.setText("—")
+        self.eval_perspective_label.setText("White perspective")
+        self.lines_depth_label.setText("")
+        self.engine_status_label.setText("Idle")
+        self.depth_info_label.setText("—")
+        self.nodes_info_label.setText("—")
+        self.nps_info_label.setText("—")
+        self.time_info_label.setText("—")
+        self.eval_graph.set_points([])
+
+    def _populate_game_info(self, headers: dict[str, str]) -> None:
+        """Show only metadata actually present in the loaded game."""
+        def player_value(name_key: str, rating_key: str) -> str:
+            name = headers.get(name_key, "").strip()
+            rating = headers.get(rating_key, "").strip()
+            if rating in {"", "?", "-"}:
+                rating = ""
+            if name in {"?", "-"}:
+                name = ""
+            if name.casefold() == name_key.casefold() and not rating:
+                name = ""
+            if name and rating:
+                return f"{name} ({rating})"
+            if name:
+                return name
+            return f"{rating} Elo" if rating else ""
+
+        values = (
+            (self.info_white, player_value("White", "WhiteElo")),
+            (self.info_black, player_value("Black", "BlackElo")),
+            (
+                self.info_result,
+                "" if headers.get("Result", "").strip() in {"", "*", "?"}
+                else headers["Result"].strip(),
+            ),
+            (
+                self.info_date,
+                next(
+                    (
+                        value.strip()
+                        for value in (headers.get("Date", ""), headers.get("UTCDate", ""))
+                        if value.strip() and value.strip() != "????.??.??"
+                    ),
+                    "",
+                ),
+            ),
+            (self.info_platform, headers.get("Site", "").strip()),
+            (
+                self.info_time_control,
+                "" if headers.get("TimeControl", "").strip() in {"", "-", "?"}
+                else headers["TimeControl"].strip(),
+            ),
+            (self.info_variant, headers.get("Variant", "").strip()),
+        )
+        has_metadata = False
+        for field, value in values:
+            field.setText(value)
+            self.game_info_grid.setRowVisible(field, bool(value))
+            has_metadata = has_metadata or bool(value)
+        self.game_info_panel.setVisible(has_metadata)
+
+    def _show_review_explanation(self, ply: int) -> None:
+        if self.session is not self._mainline_session:
+            self.explanation_source.setText("Manual variation")
+            self.explanation.setPlainText(
+                "Move explanations are available for the reviewed main game."
+            )
+            return
+        if ply == 0:
+            self.explanation_source.setText("Game start")
+            self.explanation.setPlainText("Select a move to see its review explanation.")
+            return
+        text = self._review_explanations_by_ply.get(ply)
+        assessment = self._assessments_by_ply.get(ply)
+        if text is None or assessment is None:
+            return
+        self.explanation_source.setText(
+            f"{assessment.classification.replace('_', ' ').title()} • Full-game review"
+        )
+        self.explanation.setPlainText(text)
+
+    def _start_full_game_review(self) -> None:
+        """Run Game Review's engine/assessment pipeline for the loaded mainline."""
+        # Phase 10K.2: central shutdown gate — reject new work when shutdown has started.
+        if self._shutting_down:
+            return
+        mainline = self._mainline_session
+        if not mainline.records:
+            self.board_status.setText(
+                "Load a PGN or play at least one move before starting a full-game review."
+            )
+            return
+        if self.engine_path is None:
+            self.board_status.setText(
+                "Fairy-Stockfish is not installed; full-game review is unavailable."
+            )
+            return
+        if self._game_review_running:
+            self.board_status.setText("Full-game review is already in progress.")
+            return
+
+        review_session = GameSession(board_from_fen(mainline.initial_fen))
+        for record in mainline.records:
+            review_session.play(record.move_uci)
+
+        self._classify_token += 1
         token = self._classify_token
-        session = self.session
+        cancel_event = threading.Event()
+        self._game_review_cancel_event = cancel_event
+        self._game_review_running = True
         headers = self._game_headers
         white = headers.get("White", "White")
         black = headers.get("Black", "Black")
@@ -782,33 +1248,145 @@ class AnalysisPage(QWidget):
         # Offline coach: classification uses only engine facts, never an LLM.
         coach = Coach(AISettings(model=""), self.credentials, ExplanationCache(database))
 
-        def run_classification():
+        self.right_tabs.setCurrentIndex(0)
+        self.engine_status_label.setText("Reviewing every move…")
+        self.analyse_button.setEnabled(False)
+        total_moves = len(review_session.records)
+        progress_dialog = QProgressDialog(
+            f"Reviewing {total_moves} moves with Fairy-Stockfish…",
+            "Cancel review",
+            0,
+            total_moves,
+            self,
+        )
+        progress_dialog.setWindowModality(Qt.WindowModality.NonModal)
+        progress_dialog.setMinimumDuration(0)
+        progress_dialog.canceled.connect(cancel_event.set)
+        self._game_review_cancel_button = progress_dialog.findChild(QPushButton)
+        if self._game_review_cancel_button is not None:
+            self._game_review_cancel_button.clicked.connect(cancel_event.set)
+        self._game_review_progress_dialog = progress_dialog
+        progress_dialog.show()
+
+        def run_review():
+            if cancel_event.is_set():
+                raise AnalysisCancelled("Game review cancelled")
             with UCIEngine(engine_path) as engine:
                 service = GameReviewService(engine, database, coach, settings)
                 return service.review_session(
-                    session,
+                    review_session,
                     white=white,
                     black=black,
                     result=result,
                     source="analysis",
+                    extra_headers=headers,
+                    progress=lambda current, total, _move: self._game_review_progress.emit(
+                        token, current, total
+                    ),
+                    cancel_event=cancel_event,
                 )
 
-        def classification_done(result) -> None:
-            if token != self._classify_token or self.session is not session:
-                return
-            self._assessments_by_ply = {
-                reviewed.record.ply: reviewed.assessment for reviewed in result.moves
-            }
-            self._refresh_board()
-
-        def classification_failed(message: str) -> None:
-            if token != self._classify_token or self.session is not session:
-                return
-            self.board_status.setText(f"Move classification unavailable: {message}")
-
         self._classify_worker = run_async(
-            run_classification, classification_done, classification_failed
+            run_review,
+            lambda review: self._game_review_done(token, mainline, review),
+            lambda message: self._game_review_failed(token, message),
+            context=self,
         )
+
+    def _update_game_review_progress(self, token: int, current: int, total: int) -> None:
+        if token != self._classify_token or not self._game_review_running:
+            return
+        dialog = self._game_review_progress_dialog
+        if dialog is not None:
+            dialog.setMaximum(max(1, total))
+            dialog.setValue(current)
+            dialog.setLabelText(f"Reviewing move {current} / {total} with Fairy-Stockfish…")
+        self.engine_status_label.setText(f"Reviewing move {current} / {total}…")
+
+    def _game_review_done(
+        self,
+        token: int,
+        mainline: GameSession,
+        result: ReviewResult,
+    ) -> None:
+        if token != self._classify_token or self._mainline_session is not mainline:
+            return
+        self._close_game_review_progress()
+        self._game_review_running = False
+        self._classify_worker = None
+        self.analyse_button.setEnabled(self.engine_service is not None)
+        self._assessments_by_ply = {
+            reviewed.record.ply: reviewed.assessment for reviewed in result.moves
+        }
+        self._review_explanations_by_ply = {
+            reviewed.record.ply: reviewed.explanation.text for reviewed in result.moves
+        }
+        self._refresh_board()
+        self._refresh_eval_graph()
+        if self.session is mainline:
+            self._show_review_evaluation(self.session.ply)
+        if self.eval_graph.points:
+            self.engine_status_label.setText("Full-game review complete")
+        else:
+            self.engine_status_label.setText("Review complete; no usable evaluations were returned")
+
+    def _game_review_failed(self, token: int, message: str) -> None:
+        if token != self._classify_token:
+            return
+        self._close_game_review_progress()
+        self._game_review_running = False
+        self._classify_worker = None
+        self.analyse_button.setEnabled(self.engine_service is not None)
+        if "cancelled" in message.lower():
+            self.engine_status_label.setText("Full-game review cancelled")
+            self.board_status.setText("Full-game review cancelled")
+        else:
+            self.engine_status_label.setText("Full-game review failed")
+            self.board_status.setText(f"Full-game review failed: {message}")
+
+    @staticmethod
+    def _review_score(assessment: MoveAssessment | None, ply: int):
+        if assessment is None:
+            return None
+        analysis = assessment.before if ply == 0 else assessment.after
+        if analysis.analysis_complete and analysis.variations:
+            return analysis.best_variation.score_white
+        if ply > 0:
+            return terminal_pov_score(board_from_fen(assessment.after.fen))
+        return None
+
+    @staticmethod
+    def _format_evaluation(score) -> str:
+        white_score = score.pov(chess.WHITE)
+        if white_score.is_mate():
+            mate = white_score.mate()
+            sign = "+" if white_score > chess.engine.Cp(0) else "-"
+            return f"{sign}M{abs(mate or 0)}"
+        centipawns = white_score.score()
+        return f"{centipawns / 100:+.2f}" if centipawns is not None else "—"
+
+    def _show_review_evaluation(self, ply: int) -> None:
+        assessment = (
+            self._assessments_by_ply.get(ply)
+            if ply > 0
+            else self._assessments_by_ply.get(1)
+        )
+        score = self._review_score(assessment, ply)
+        if score is None:
+            return
+        white_cp = self._review_eval_white_cp(assessment, ply)
+        label = self._format_evaluation(score)
+        self.evaluation_bar.set_score(white_cp)
+        self.eval_score_label.setText(label)
+        self.eval_perspective_label.setText("White perspective")
+        self.eval_label.setText(f"Evaluation: {label} (White perspective) • Full-game review")
+
+    @staticmethod
+    def _review_eval_white_cp(assessment: MoveAssessment, ply: int) -> int:
+        mover_score = (
+            assessment.eval_before_mover if ply == 0 else assessment.eval_after_mover
+        )
+        return mover_score_to_white(mover_score, assessment.mover)
 
     def _load_pasted_pgn(self) -> None:
         """Load PGN text pasted into the text box (Chess.com PGN4 or Lichess)."""
@@ -908,6 +1486,19 @@ class AnalysisPage(QWidget):
         self._refresh_board()
         self._submit_current_analysis()
 
+    def _on_eval_graph_ply_selected(self, ply: int) -> None:
+        if self.session is self._mainline_session and ply == self.session.ply:
+            return
+        self._stop_analysis()
+        self._leave_variation()
+        self.session.go_to_ply(ply)
+        self.current_analysis = None
+        self._hint_level = 0
+        self.board_widget.set_hint_square(None)
+        self._refresh_board()
+        self._show_review_evaluation(ply)
+        self._submit_current_analysis(clear_eval=False)
+
     def _keyboard_focus_uses_arrows(self) -> bool:
         """True when the focused control must keep the arrow keys for itself."""
         focus = QApplication.focusWidget()
@@ -1000,6 +1591,7 @@ class AnalysisPage(QWidget):
             self._refresh_board()
             self._submit_current_analysis()
             return
+        self._clear_assessments()
         if self.live_game_id is None:
             self.live_game_id = self.games.create(
                 white="White",
@@ -1037,12 +1629,16 @@ class AnalysisPage(QWidget):
             return
         self._play_move(self.current_analysis.best_move)
 
-    def _submit_current_analysis(self) -> None:
+    def _submit_current_analysis(self, *, clear_eval: bool = True) -> None:
         self.current_threat_analysis = None
         self._threat_for_fen = ""
         self.board_widget.set_threat_arrows([])
         self.board_widget.set_variation_arrows([])
-        self._request_analysis(self.session.fen(), self._current_analysis_done)
+        self._request_analysis(
+            self.session.fen(),
+            self._current_analysis_done,
+            clear_eval=clear_eval,
+        )
 
     def _request_analysis(
         self,
@@ -1052,6 +1648,10 @@ class AnalysisPage(QWidget):
         clear_eval: bool = True,
         settings: EngineSettings | None = None,
     ) -> None:
+        # Phase 10K.4: never submit new engine work once shutdown begins.
+        if self._shutting_down:
+            return
+        self._initial_analysis_requested = True
         if clear_eval:
             self.evaluation_bar.set_score(None)
         if self.engine_service is None:
@@ -1062,46 +1662,85 @@ class AnalysisPage(QWidget):
         self._stop_analysis()
         self._request_fen = fen
         self._request_callback = callback
-        self._request = self.engine_service.submit(fen, settings or self._controls_settings())
+        effective_settings = settings or self._controls_settings()
+        self._retry_request = (fen, callback, clear_eval, effective_settings)
+        self.retry_analysis_button.hide()
+        try:
+            self._request = self.engine_service.submit(fen, effective_settings)
+        except Exception as exc:
+            self.board_status.setText(f"Engine error: {exc}")
+            self.retry_analysis_button.show()
+            return
+        self._last_partial = None
+        self._pending_arrow_refresh = False
         self.progress.show()
         self.stop_button.setEnabled(True)
+        self.engine_status_label.setText("Searching…")
         if clear_eval:
             self.board_status.setText("Analyzing Atomic Chess position…")
         self._poll_timer.start()
+        if fen == self.session.fen():
+            self._arrow_timer.start()
 
     def _poll_analysis(self) -> None:
-        if self._request is None:
+        timer = self._perf_operation_timer
+        with timer.measure("analysis._poll_analysis") if timer is not None else nullcontext():
+            if self._shutting_down:
+                self._stop_analysis()
+                return
+            if self._request is None:
+                self._poll_timer.stop()
+                self._arrow_timer.stop()
+                return
+            if not self._request.future.done():
+                partial = self._request.get_partial()
+                if (
+                    partial is not None
+                    and partial is not self._last_partial
+                    and partial.fen == self.session.fen()
+                    and self._request_fen == self.session.fen()
+                    and partial.variations
+                ):
+                    self._last_partial = partial
+                    self._show_live_analysis(partial)
+                return
+            request = self._request
+            callback = self._request_callback
+            self._request = None
+            self._request_callback = None
             self._poll_timer.stop()
+            self._arrow_timer.stop()
+            self._pending_arrow_refresh = False
+            self.progress.hide()
+            self.stop_button.setEnabled(False)
+            self.engine_status_label.setText("Idle")
+            try:
+                result = request.future.result()
+            except AnalysisCancelled:
+                self.board_status.setText("Analysis cancelled")
+                return
+            except EngineError as exc:
+                self.board_status.setText(str(exc))
+                self.retry_analysis_button.show()
+                return
+            except Exception as exc:
+                self.board_status.setText(f"Engine error: {exc}")
+                self.retry_analysis_button.show()
+                return
+            self.retry_analysis_button.hide()
+            if callback is not None:
+                callback(result)
+
+    def _retry_analysis(self) -> None:
+        if self._retry_request is None:
             return
-        if not self._request.future.done():
-            partial = self._request.get_partial()
-            if partial is not None and partial.fen == self.session.fen() and partial.variations:
-                score = score_to_white(partial.best_variation.score_white)
-                self.evaluation_bar.set_score(score)
-                self.eval_label.setText(
-                    f"Evaluation: {score / 100:+.2f} (White perspective)  •  Depth {partial.depth}…  •  Nodes {partial.nodes:,}"
-                )
-            return
-        request = self._request
-        callback = self._request_callback
-        self._request = None
-        self._request_callback = None
-        self._poll_timer.stop()
-        self.progress.hide()
-        self.stop_button.setEnabled(False)
-        try:
-            result = request.future.result()
-        except AnalysisCancelled:
-            self.board_status.setText("Analysis cancelled")
-            return
-        except EngineError as exc:
-            self.board_status.setText(str(exc))
-            return
-        except Exception as exc:
-            self.board_status.setText(f"Engine error: {exc}")
-            return
-        if callback is not None:
-            callback(result)
+        fen, callback, clear_eval, settings = self._retry_request
+        self._request_analysis(
+            fen,
+            callback,
+            clear_eval=clear_eval,
+            settings=settings,
+        )
 
     def _stop_analysis(self) -> None:
         if self._request is not None and self.engine_service is not None:
@@ -1109,10 +1748,66 @@ class AnalysisPage(QWidget):
         self._request = None
         self._request_callback = None
         self._poll_timer.stop()
+        self._arrow_timer.stop()
+        self._pending_arrow_refresh = False
         self.progress.hide()
         self.stop_button.setEnabled(False)
 
+    def _show_live_analysis(self, analysis: PositionAnalysis) -> None:
+        timer = self._perf_operation_timer
+        with timer.measure("analysis._show_live_analysis") if timer is not None else nullcontext():
+            if analysis.fen != self.session.fen():
+                return
+            self.current_analysis = analysis
+            self.variations.clear()
+            for line in analysis.variations:
+                score = score_to_white(line.score_white)
+                item = QListWidgetItem(
+                    f"#{line.multipv}  {score / 100:+.2f}  {' '.join(line.pv)}"
+                )
+                item.setData(Qt.ItemDataRole.UserRole, line.pv)
+                self.variations.addItem(item)
+
+            score = score_to_white(analysis.best_variation.score_white)
+            self.evaluation_bar.set_score(score)
+            self.eval_score_label.setText(f"{score / 100:+.2f}")
+            self.eval_perspective_label.setText(
+                "Black perspective"
+                if self.board_widget.orientation == chess.BLACK
+                else "White perspective"
+            )
+            self.lines_depth_label.setText(f"Depth {analysis.depth}")
+            self.depth_info_label.setText(str(analysis.depth))
+            self.seldepth_info_label.setText(
+                str(analysis.seldepth) if analysis.seldepth else "—"
+            )
+            self.nodes_info_label.setText(f"{analysis.nodes:,}")
+            self.nps_info_label.setText(f"{analysis.nps:,}" if analysis.nps else "—")
+            self.time_info_label.setText(
+                f"{analysis.time_ms / 1000:.1f}s" if analysis.time_ms else "—"
+            )
+            self.engine_status_label.setText(f"Analyzing… depth {analysis.depth}")
+            self.eval_label.setText(
+                f"Evaluation: {score / 100:+.2f} (White perspective)  •  "
+                f"Depth {analysis.depth}  •  Nodes {analysis.nodes:,}"
+            )
+            self._pending_arrow_refresh = True
+
+    def _redraw_live_arrows(self) -> None:
+        if not self._pending_arrow_refresh:
+            return
+        self._pending_arrow_refresh = False
+        if (
+            self.current_analysis is not None
+            and self.current_analysis.fen == self.session.fen()
+        ):
+            self._refresh_arrows()
+
     def _current_analysis_done(self, analysis: PositionAnalysis) -> None:
+        # Phase 10K.4: suppress the UI refresh and any follow-up work (hint,
+        # computer move, threat analysis) once shutdown begins.
+        if self._shutting_down:
+            return
         if analysis.fen != self.session.fen():
             return
         self.current_analysis = analysis
@@ -1135,6 +1830,7 @@ class AnalysisPage(QWidget):
             self.eval_label.setText(
                 f"Evaluation: {score / 100:+.2f} (Game over)" if score is not None else "Evaluation: Game over"
             )
+            self.eval_score_label.setText("—" if score is None else f"{score / 100:+.2f}")
             self.board_widget.set_best_move(None)
             self.board_widget.set_variation_arrows([])
             self.board_widget.set_threat_arrows([])
@@ -1148,11 +1844,65 @@ class AnalysisPage(QWidget):
         best = analysis.best_variation
         score = score_to_white(best.score_white)
         self.evaluation_bar.set_score(score)
+        self.eval_score_label.setText(f"{score / 100:+.2f}")
+        self.eval_perspective_label.setText(
+            "Black perspective" if self.board_widget.orientation == chess.BLACK else "White perspective"
+        )
+        self.lines_depth_label.setText(f"Depth {analysis.depth}")
+        self.depth_info_label.setText(str(analysis.depth))
+        self.seldepth_info_label.setText(
+            str(analysis.seldepth) if analysis.seldepth else "—"
+        )
+        self.nodes_info_label.setText(f"{analysis.nodes:,}")
+        self.time_info_label.setText(
+            f"{analysis.time_ms / 1000:.1f}s" if analysis.time_ms else "—"
+        )
+        self.nps_info_label.setText(f"{analysis.nps:,}" if analysis.nps else "—")
+        self.engine_status_label.setText("Analysis complete")
         self.eval_label.setText(
             f"Evaluation: {score / 100:+.2f} (White perspective)  •  Depth {analysis.depth}  •  Nodes {analysis.nodes:,}"
         )
+        self._refresh_eval_graph()
         self._refresh_arrows()
         self._update_turn_status()
+
+    def _refresh_eval_graph(self) -> None:
+        """Populate the graph from complete, white-relative review evaluations."""
+        points: list[EvalPoint] = []
+        records = self._mainline_session.records
+        first = self._assessments_by_ply.get(1)
+        initial_score = self._review_score(first, 0)
+        if first is not None and initial_score is not None and records:
+            points.append(
+                EvalPoint(
+                    ply=0,
+                    eval_white_cp=self._review_eval_white_cp(first, 0),
+                    classification="good",
+                    san="Start",
+                    eval_label=self._format_evaluation(initial_score),
+                )
+            )
+        for record in records:
+            assessment = self._assessments_by_ply.get(record.ply)
+            score = self._review_score(assessment, record.ply)
+            if assessment is None or score is None:
+                continue
+            points.append(
+                EvalPoint(
+                    ply=record.ply,
+                    eval_white_cp=self._review_eval_white_cp(assessment, record.ply),
+                    classification=(
+                        assessment.classification
+                        if assessment is not None
+                        and assessment.classification != "analysis_incomplete"
+                        else "good"
+                    ),
+                    san=record.san,
+                    eval_label=self._format_evaluation(score),
+                )
+            )
+        self.eval_graph.set_points(points)
+        self.eval_graph.set_current_ply(self.session.ply)
 
     @staticmethod
     def _threat_fen_for(board: chess.variant.AtomicBoard) -> str | None:
@@ -1164,6 +1914,9 @@ class AnalysisPage(QWidget):
         return flipped.fen()
 
     def _submit_threat_analysis(self, for_fen: str) -> None:
+        # Phase 10K.2: reject new threat-analysis work once shutdown has started.
+        if self._shutting_down:
+            return
         if self.engine_service is None or self.session.fen() != for_fen:
             return
         threat_fen = self._threat_fen_for(self.session.board)
@@ -1175,10 +1928,11 @@ class AnalysisPage(QWidget):
         base = self._controls_settings()
         threat_settings = EngineSettings(
             depth=min(base.depth, 10),
-            movetime_ms=min(base.movetime_ms, 600),
+            movetime_ms=min(base.movetime_ms or 600, 600),
             threads=base.threads,
             hash_mb=base.hash_mb,
             multipv=min(max(base.multipv, 3), 5),
+            auto_depth=False,
         )
         self._request_analysis(
             threat_fen,
@@ -1203,48 +1957,56 @@ class AnalysisPage(QWidget):
             self._submit_threat_analysis(self.session.fen())
 
     def _refresh_arrows(self) -> None:
-        var_alphas = (225, 150, 100, 68, 48)
-        var_widths = (6.0, 5.0, 4.3, 3.7, 3.2)
-        threat_alphas = (210, 145, 95, 65, 45)
-        threat_widths = (5.5, 4.6, 4.0, 3.4, 3.0)
+        timer = self._perf_operation_timer
+        with timer.measure("analysis._refresh_arrows") if timer is not None else nullcontext():
+            var_alphas = (225, 150, 100, 68, 48)
+            var_widths = (6.0, 5.0, 4.3, 3.7, 3.2)
+            threat_alphas = (210, 145, 95, 65, 45)
+            threat_widths = (5.5, 4.6, 4.0, 3.4, 3.0)
 
-        analysis = self.current_analysis
-        if analysis is not None and analysis.variations and self.show_variation_arrows.isChecked():
-            ordered = sorted(analysis.variations, key=lambda v: v.multipv)
-            # When Show Threat is also enabled, limit variation arrows to 1st best move only.
-            limit = 1 if self.show_threat.isChecked() else len(ordered)
-            arrows: list[ArrowSpec] = []
-            for idx, line in enumerate(ordered[:limit]):
-                if not line.pv:
-                    continue
-                alpha = var_alphas[idx] if idx < len(var_alphas) else max(32, 48 - (idx - 4) * 8)
-                width = var_widths[idx] if idx < len(var_widths) else 3.0
-                arrows.append(ArrowSpec(uci=line.pv[0], color=None, alpha=alpha, width=width))
-            self.board_widget.set_best_move(analysis.best_move)
-            self.board_widget.set_variation_arrows(arrows)
-        else:
-            self.board_widget.set_best_move(None)
-            self.board_widget.set_variation_arrows([])
+            analysis = self.current_analysis
+            if analysis is not None and analysis.variations and self.show_variation_arrows.isChecked():
+                ordered = sorted(analysis.variations, key=lambda v: v.multipv)
+                # When Show Threat is also enabled, limit variation arrows to 1st best move only.
+                limit = 1 if self.show_threat.isChecked() else len(ordered)
+                arrows: list[ArrowSpec] = []
+                for idx, line in enumerate(ordered[:limit]):
+                    if not line.pv:
+                        continue
+                    alpha = var_alphas[idx] if idx < len(var_alphas) else max(32, 48 - (idx - 4) * 8)
+                    width = var_widths[idx] if idx < len(var_widths) else 3.0
+                    arrows.append(ArrowSpec(uci=line.pv[0], color=None, alpha=alpha, width=width))
+                self.board_widget.set_best_move(analysis.best_move)
+                self.board_widget.set_variation_arrows(arrows)
+            else:
+                self.board_widget.set_best_move(None)
+                self.board_widget.set_variation_arrows([])
 
-        if (
-            self.show_threat.isChecked()
-            and self.current_threat_analysis is not None
-            and self._threat_for_fen == self.session.fen()
-            and self.current_threat_analysis.variations
-        ):
-            ordered_threats = sorted(self.current_threat_analysis.variations, key=lambda v: v.multipv)
-            t_arrows: list[ArrowSpec] = []
-            for idx, line in enumerate(ordered_threats):
-                if not line.pv:
-                    continue
-                alpha = threat_alphas[idx] if idx < len(threat_alphas) else max(30, 45 - (idx - 4) * 8)
-                width = threat_widths[idx] if idx < len(threat_widths) else 2.8
-                t_arrows.append(ArrowSpec(uci=line.pv[0], color="#d9534f", alpha=alpha, width=width))
-            self.board_widget.set_threat_arrows(t_arrows)
-        else:
-            self.board_widget.set_threat_arrows([])
+            if (
+                self.show_threat.isChecked()
+                and self.current_threat_analysis is not None
+                and self._threat_for_fen == self.session.fen()
+                and self.current_threat_analysis.variations
+            ):
+                ordered_threats = sorted(self.current_threat_analysis.variations, key=lambda v: v.multipv)
+                t_arrows: list[ArrowSpec] = []
+                for idx, line in enumerate(ordered_threats):
+                    if not line.pv:
+                        continue
+                    alpha = threat_alphas[idx] if idx < len(threat_alphas) else max(30, 45 - (idx - 4) * 8)
+                    width = threat_widths[idx] if idx < len(threat_widths) else 2.8
+                    t_arrows.append(ArrowSpec(uci=line.pv[0], color="#d9534f", alpha=alpha, width=width))
+                self.board_widget.set_threat_arrows(t_arrows)
+            else:
+                self.board_widget.set_threat_arrows([])
 
     def _move_analysis_done(self, before: PositionAnalysis, after: PositionAnalysis, record) -> None:
+        # Phase 10K.2: central shutdown gate. Once shutdown has started this
+        # completion callback must suppress every UI update and the follow-up
+        # explanation worker, not merely the worker. It owns no mandatory
+        # cleanup, so returning here is safe.
+        if self._shutting_down:
+            return
         assessment = assess_move(before, after, record.move_uci, record.mover)
         category = categorize_mistake(assessment, record.ply)
         self.current_analysis = after
@@ -1298,6 +2060,7 @@ class AnalysisPage(QWidget):
                 lambda: self.coach.explain(assessment, category),
                 save_explanation,
                 lambda message: self.explanation_source.setText(f"Explanation error: {message}"),
+                context=self,
             )
         )
 
@@ -1325,6 +2088,26 @@ class AnalysisPage(QWidget):
         self.return_button.setEnabled(False)
         self._refresh_board()
         self._refresh_arrows()
+
+    def notify_shutdown(self) -> None:
+        """Phase 10K.2: set the shutdown gate so no new workers can be launched."""
+        self._shutting_down = True
+        self._game_review_cancel_event.set()
+        self._stop_analysis()
+        if self.engine_service is not None:
+            self.engine_service.close()
+
+    def is_running(self) -> bool:
+        """Return True if a worker is still running."""
+        return (
+            self._game_review_running
+            or self._classify_worker is not None
+            or bool(self._workers)
+            or (
+                self.engine_service is not None
+                and self.engine_service.shutdown_pending()
+            )
+        )
 
     def closeEvent(self, event) -> None:
         self._clear_assessments()

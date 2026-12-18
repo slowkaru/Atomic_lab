@@ -1,17 +1,23 @@
 from __future__ import annotations
 
+import logging
+import shutil
+import threading
 from pathlib import Path
+from typing import Callable
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QThreadPool, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
+    QDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QStyle,
@@ -21,6 +27,14 @@ from PySide6.QtWidgets import (
 
 from atomic_lab.ai.credentials import CredentialStore
 from atomic_lab.gui.layout_parts import page_root
+from atomic_lab.gui.maintenance import (
+    MaintenanceRelay,
+    MaintenanceTask,
+    RestoreBackupDialog,
+    describe_backup,
+    human_size,
+)
+from atomic_lab.gui.storage_messages import describe_storage_error
 from atomic_lab.gui.wheel_safe import WheelSafeComboBox, WheelSafeDoubleSpinBox, WheelSafeSpinBox
 from atomic_lab.gui.themes import (
     APP_PALETTES,
@@ -35,11 +49,28 @@ from atomic_lab.gui.workers import run_async
 from atomic_lab.storage.database import Database
 from atomic_lab.storage.repositories import MoveRepository, SettingsRepository
 
+LOGGER = logging.getLogger(__name__)
+
+# Human-readable labels for the durable maintenance states, so the Storage
+# section never shows a raw state key to the user.
+_MAINTENANCE_STATE_LABELS = {
+    "schema_pending": "Preparing the database…",
+    "schema_ready": "Explorer index maintenance has not run yet",
+    "coverage_pending": "Explorer data preparation pending",
+    "coverage_running": "Preparing Explorer data…",
+    "index_pending": "Explorer index not built yet",
+    "index_building": "Explorer index build was interrupted",
+    "index_verifying": "Explorer index verification was interrupted",
+    "publish_pending": "Explorer index ready to publish",
+    "complete": "Up to date",
+}
+
 
 class SettingsPage(QWidget):
     settings_saved = Signal()
     profile_saved = Signal(str)
     performance_overlay_changed = Signal(bool)
+    database_restored = Signal()
 
     def __init__(
         self,
@@ -240,10 +271,7 @@ class SettingsPage(QWidget):
         accounts_form.addRow("Chess.com username", self.chesscom_username)
         root.addLayout(accounts_form)
 
-        database_title = QLabel("Storage")
-        database_title.setObjectName("SectionTitle")
-        root.addWidget(database_title)
-        root.addWidget(QLabel(f"Database: {Path(self.database.path).resolve()}"))
+        self._build_storage_section(root)
         root.addStretch(1)
         scroll.setWidget(container)
         outer.addWidget(scroll)
@@ -263,6 +291,394 @@ class SettingsPage(QWidget):
         self.save_profile_button.clicked.connect(self._save_profile)
         self.delete_key_button.clicked.connect(self._delete_key)
         self.test_button.clicked.connect(self._test_provider)
+
+    # ------------------------------------------------------------------ #
+    # Storage maintenance (Phase 9): backup, index maintenance, restore
+    # ------------------------------------------------------------------ #
+
+    def _build_storage_section(self, root: QVBoxLayout) -> None:
+        """Build the "Storage" section: status, actions and progress.
+
+        Every action is dispatched to a dedicated single-thread worker pool (see
+        :meth:`_start_storage_task`), so the GUI thread never blocks behind a
+        backup, an index build/verify/publish or a restoration.
+        """
+        title = QLabel("Storage")
+        title.setObjectName("SectionTitle")
+        root.addWidget(title)
+        description = QLabel(
+            "Create verified backups, build the Explorer index, and restore a "
+            "backup. These tasks run in the background, so you can keep using "
+            "Atomic Lab while they work."
+        )
+        description.setObjectName("Muted")
+        description.setWordWrap(True)
+        root.addWidget(description)
+
+        self.storage_status = QLabel("")
+        self.storage_status.setObjectName("Muted")
+        self.storage_status.setWordWrap(True)
+        self.storage_status.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        root.addWidget(self.storage_status)
+
+        buttons = QHBoxLayout()
+        self.backup_button = QPushButton("Create verified backup")
+        self.maintenance_button = QPushButton("Build / verify Explorer index")
+        self.restore_button = QPushButton("Restore from backup…")
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setEnabled(False)
+        for button, handler in (
+            (self.backup_button, self._create_backup),
+            (self.maintenance_button, self._run_index_maintenance),
+            (self.restore_button, self._restore_backup),
+            (self.cancel_button, self._cancel_maintenance),
+        ):
+            button.clicked.connect(handler)
+            buttons.addWidget(button)
+        buttons.addStretch(1)
+        root.addLayout(buttons)
+
+        self.storage_progress = QProgressBar()
+        # Indeterminate: the storage layer reports meaningful milestones, not a
+        # trustworthy percentage, so a spinner is more honest than a fake bar.
+        self.storage_progress.setRange(0, 0)
+        self.storage_progress.setTextVisible(False)
+        self.storage_progress.setVisible(False)
+        root.addWidget(self.storage_progress)
+
+        self.storage_detail = QLabel("")
+        self.storage_detail.setObjectName("Muted")
+        self.storage_detail.setWordWrap(True)
+        root.addWidget(self.storage_detail)
+
+        # A dedicated, single-thread pool so only one maintenance task ever runs
+        # at a time and the global pool used by the rest of the GUI stays free.
+        self._storage_pool = QThreadPool(self)
+        self._storage_pool.setMaxThreadCount(1)
+        self._storage_relay: MaintenanceRelay | None = None
+        self._storage_cancel: threading.Event | None = None
+        self._storage_busy = False
+        self._storage_cancellable = False
+        self._storage_operation = "The storage operation"
+        self._storage_retry: Callable[[], None] | None = None
+        # Phase 10K.4: set once the application starts shutting down; no new
+        # storage work may be launched and completion dialogs are suppressed.
+        self._shutting_down = False
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().showEvent(event)
+        # Refresh the status whenever the page becomes visible so the size,
+        # maintenance state and backup count reflect the latest work.
+        self._refresh_storage_status()
+
+    def _refresh_storage_status(self) -> None:
+        """Show the database path/size, maintenance state and backup location."""
+        database = self.database
+        try:
+            database_path = Path(database.path).resolve()
+        except OSError:
+            database_path = Path(database.path)
+        size = 0
+        for suffix in ("", "-wal"):
+            try:
+                size += Path(f"{database.path}{suffix}").stat().st_size
+            except OSError:
+                continue
+        lines = [f"Database: {database_path}  ({human_size(size)})"]
+        state = database.migration_state()
+        if state is None:
+            lines.append("Maintenance status: not available for this database")
+        else:
+            lines.append(f"Maintenance status: {_MAINTENANCE_STATE_LABELS.get(state, state)}")
+        backup_dir = database.backup_dir
+        if backup_dir is None:
+            lines.append("Backups: not available for an in-memory database")
+        else:
+            backups = database.list_maintenance_backups()
+            lines.append(f"Backups: {len(backups)} verified in {backup_dir}")
+            try:
+                usage = shutil.disk_usage(database_path.parent)
+                lines.append(f"Free disk space: {human_size(usage.free)}")
+            except OSError:
+                lines.append("Free disk space: unavailable")
+        self.storage_status.setText("\n".join(lines))
+
+    def _set_storage_busy(self, busy: bool, *, cancellable: bool = False) -> None:
+        """Toggle the busy state: actions are disabled, Cancel is enabled only
+        when the running task can be stopped safely."""
+        self._storage_busy = busy
+        self._storage_cancellable = busy and cancellable
+        for button in (self.backup_button, self.maintenance_button, self.restore_button):
+            button.setEnabled(not busy)
+        self.cancel_button.setEnabled(busy and cancellable)
+        self.storage_progress.setVisible(busy)
+        if not busy:
+            self._storage_cancel = None
+            relay = self._storage_relay
+            self._storage_relay = None
+            if relay is not None:
+                relay.deleteLater()
+            self.storage_detail.clear()
+
+    def _start_storage_task(
+        self,
+        function: Callable[[threading.Event, Callable[[str, str], None]], object],
+        *,
+        operation: str,
+        busy_text: str,
+        on_success: Callable[[object], None],
+        cancellable: bool = False,
+        retry: Callable[[], None] | None = None,
+    ) -> None:
+        """Run one storage call on the storage worker, off the GUI thread.
+
+        ``function(cancel_event, progress)`` receives the cooperative cancel
+        event the storage layer polls and a ``progress(label, detail)`` callback.
+        A raised exception is delivered as the *exception object* so the message
+        shown to the user is translated (never a raw traceback) while the full
+        diagnostic is logged by :func:`describe_storage_error`.
+        """
+        if self._shutting_down or self._storage_busy:
+            return
+        self._storage_operation = operation
+        self._storage_retry = retry
+        self._set_storage_busy(True, cancellable=cancellable)
+        self.storage_detail.setText(busy_text)
+        cancel = threading.Event()
+        self._storage_cancel = cancel
+
+        task = MaintenanceTask(function, cancel)
+        previous = self._storage_relay
+        relay = MaintenanceRelay(
+            self._on_storage_progress, on_success, self._on_storage_error, self
+        )
+        task.signals.progress.connect(relay.deliver_progress)
+        task.signals.result.connect(relay.deliver_result)
+        task.signals.error.connect(relay.deliver_error)
+        self._storage_relay = relay
+        if previous is not None:
+            previous.deleteLater()
+        self._storage_pool.start(task)
+
+    def _on_storage_progress(self, label: str, detail: str) -> None:
+        self.storage_detail.setText(f"{label}… {detail}".strip() if detail else f"{label}…")
+
+    def _on_storage_error(self, exc: BaseException) -> None:
+        """Present a storage failure as a friendly message; keep the details logged."""
+        message = describe_storage_error(exc, operation=self._storage_operation)
+        retry = self._storage_retry
+        # Mandatory cleanup runs first, even during shutdown.
+        self._set_storage_busy(False)
+        if self._shutting_down:
+            # No dialog and no retry path once the application is shutting down.
+            LOGGER.info("Storage failure during shutdown suppressed: %s", message.title)
+            return
+        self._refresh_storage_status()
+        box = QMessageBox(self)
+        box.setWindowTitle(message.title)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(message.title)
+        box.setInformativeText(message.body)
+        retry_button = None
+        if message.retryable and retry is not None:
+            retry_button = box.addButton("Try again", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.exec()
+        if retry_button is not None and box.clickedButton() is retry_button:
+            retry()
+
+    def request_storage_cancel(self) -> None:
+        """Ask the running task to stop, if it can be stopped safely.
+
+        Only a task whose cancellation the storage layer polls cooperatively -
+        index maintenance - is stopped; a backup or a restoration runs to a
+        atomic, safe conclusion rather than being interrupted.
+        """
+        cancel = self._storage_cancel
+        if cancel is not None and self._storage_cancellable:
+            cancel.set()
+
+    def _cancel_maintenance(self) -> None:
+        """Cancel button handler: request a safe stop and reflect it in the UI."""
+        if not self._storage_cancellable:
+            return
+        self.request_storage_cancel()
+        self.cancel_button.setEnabled(False)
+        self.storage_detail.setText("Cancelling safely…")
+
+    def _create_backup(self) -> None:
+        def run(cancel_event: threading.Event, progress) -> object:
+            progress("Creating a verified backup", "")
+            return self.database.create_maintenance_backup(operation="manual")
+
+        self._start_storage_task(
+            run,
+            operation="The backup",
+            busy_text="Creating a verified backup…",
+            on_success=self._on_backup_done,
+            retry=self._create_backup,
+        )
+
+    def _on_backup_done(self, metadata: object) -> None:
+        self._set_storage_busy(False)
+        if self._shutting_down:
+            return
+        self._refresh_storage_status()
+        if metadata is None:
+            QMessageBox.information(
+                self,
+                "Nothing to back up",
+                "This database is empty, so there is nothing worth backing up yet.",
+            )
+            return
+        path = getattr(metadata, "path", None)
+        QMessageBox.information(
+            self,
+            "Backup created",
+            "A verified backup was created and its integrity check passed.\n\n"
+            + (describe_backup(Path(path)) if path else ""),
+        )
+
+    def _run_index_maintenance(self) -> None:
+        def run(cancel_event: threading.Event, progress) -> object:
+            # A worker-owned handle: the multi-gigabyte build and verification
+            # never touch the shared GUI-thread connection.
+            with self.database.write_connection() as connection:
+                return self.database.run_index_maintenance(
+                    connection,
+                    cancel_event=cancel_event,
+                    progress_callback=progress,
+                )
+
+        self._start_storage_task(
+            run,
+            operation="Index maintenance",
+            busy_text="Preparing the Explorer index…",
+            on_success=self._on_index_maintenance_done,
+            cancellable=True,
+        )
+
+    def _on_index_maintenance_done(self, report: object) -> None:
+        self._set_storage_busy(False)
+        if self._shutting_down:
+            return
+        self._refresh_storage_status()
+        if getattr(report, "cancelled", False):
+            QMessageBox.information(
+                self,
+                "Index maintenance cancelled",
+                "Index maintenance was stopped before it finished. Your data is "
+                "safe and the work will resume the next time you run it.",
+            )
+            return
+        if getattr(report, "complete", False):
+            QMessageBox.information(
+                self,
+                "Explorer index ready",
+                "The Explorer index was built, verified and published successfully.",
+            )
+            return
+        # Not complete and not cancelled: an honest, non-success report.
+        QMessageBox.warning(
+            self,
+            "Index maintenance incomplete",
+            "Explorer index maintenance did not finish. The database is in a safe, "
+            "resumable state - please try again.",
+        )
+
+    def _restore_backup(self) -> None:
+        backups = self.database.list_maintenance_backups()
+        if not backups:
+            QMessageBox.information(
+                self,
+                "No backups available",
+                "There are no verified backups to restore yet. Create a backup "
+                "first, or check the backup folder shown above.",
+            )
+            return
+        dialog = RestoreBackupDialog(backups, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        path = dialog.selected_path()
+        if path is None:
+            return
+
+        # Explicit confirmation, naming the exact snapshot that will replace the
+        # current database.
+        confirm = QMessageBox(self)
+        confirm.setWindowTitle("Restore database")
+        confirm.setIcon(QMessageBox.Icon.Warning)
+        confirm.setText("Replace the current database with this backup?")
+        confirm.setInformativeText(
+            f"{describe_backup(path)}\n\n{path}\n\n"
+            "The current database is preserved until the selected backup is "
+            "verified, so an interrupted restore leaves it intact. Atomic Lab "
+            "will reload your data afterwards."
+        )
+        restore_button = confirm.addButton("Restore", QMessageBox.ButtonRole.DestructiveRole)
+        confirm.addButton(QMessageBox.StandardButton.Cancel)
+        confirm.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        confirm.exec()
+        if confirm.clickedButton() is not restore_button:
+            return
+        self._restore_from(path)
+
+    def _restore_from(self, path: Path) -> None:
+        def run(cancel_event: threading.Event, progress) -> object:
+            progress("Restoring the database from backup", path.name)
+            return self.database.restore_from_backup(path)
+
+        self._start_storage_task(
+            run,
+            operation="Restoration",
+            busy_text=f"Restoring from {path.name}…",
+            on_success=self._on_restore_done,
+        )
+
+    def _on_restore_done(self, metadata: object) -> None:
+        self._set_storage_busy(False)
+        if self._shutting_down:
+            # Cleanup (relay release, busy flag) is done; suppress both the
+            # dialog and the page-refresh signal while the application exits.
+            return
+        self._refresh_storage_status()
+        QMessageBox.information(
+            self,
+            "Database restored",
+            "The database was restored from the selected backup and re-verified. "
+            "The application has reloaded its data.",
+        )
+        # Tell the window to refresh every affected page against the reopened
+        # shared connection.
+        self.database_restored.emit()
+
+    def is_storage_busy(self) -> bool:
+        """Whether a storage task is currently running (used by window shutdown)."""
+        return self._storage_busy
+
+    def notify_shutdown(self) -> None:
+        """Enter shutdown: refuse new storage work and cancel what can be stopped.
+
+        Phase 10K.4: called by ``MainWindow.closeEvent`` before the asynchronous
+        drain begins.  Once set, ``_start_storage_task`` rejects new backup,
+        restore or maintenance launches and the completion callbacks suppress
+        their dialogs and follow-up signals (while still performing mandatory
+        cleanup).
+        """
+        self._shutting_down = True
+        self.request_storage_cancel()
+
+    def shutdown_storage(self) -> None:
+        """Cancel any cancellable storage task.
+
+        Phase 10K.2: we no longer call ``waitForDone`` here because doing so on
+        the GUI thread blocks the event loop.  The window's async drain timer
+        (``_poll_shutdown_drain``) queries ``is_storage_busy()`` and waits for
+        the pool to become idle before closing the database.
+        """
+        self.request_storage_cancel()
 
     def _add_color_row(self, form: QFormLayout, label: str, attribute: str) -> None:
         editor = QLineEdit()
@@ -486,4 +902,4 @@ class SettingsPage(QWidget):
             self.test_button.setEnabled(True)
             self.status.setText(f"Provider test failed: {message}")
 
-        self._workers.append(run_async(test, done, failed))
+        self._workers.append(run_async(test, done, failed, context=self))

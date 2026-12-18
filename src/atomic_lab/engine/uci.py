@@ -50,15 +50,16 @@ NNUE_DOWNLOAD_URL = (
 @dataclass(frozen=True)
 class EngineSettings:
     depth: int = 12
-    movetime_ms: int = 1_500
+    movetime_ms: int | None = 1_500
     threads: int = 1
     hash_mb: int = 16
     multipv: int = 3
+    auto_depth: bool = False
 
     def __post_init__(self) -> None:
         if not 1 <= self.depth <= 99:
             raise ValueError("Depth must be between 1 and 99")
-        if not 1 <= self.movetime_ms <= 600_000:
+        if self.movetime_ms is not None and not 1 <= self.movetime_ms <= 600_000:
             raise ValueError("Think time must be between 1 and 600000 ms")
         if not 1 <= self.threads <= 64:
             raise ValueError("Threads must be between 1 and 64")
@@ -75,6 +76,9 @@ class InfoUpdate:
     multipv: int
     score: chess.engine.PovScore
     pv: tuple[str, ...]
+    seldepth: int = 0
+    nps: int = 0
+    time_ms: int = 0
 
 
 def parse_info_line(line: str, perspective: chess.Color) -> InfoUpdate | None:
@@ -83,7 +87,10 @@ def parse_info_line(line: str, perspective: chess.Color) -> InfoUpdate | None:
         return None
 
     depth = 0
+    seldepth = 0
     nodes = 0
+    nps = 0
+    time_ms = 0
     multipv = 1
     score: chess.engine.Score | None = None
     pv: tuple[str, ...] = ()
@@ -93,8 +100,17 @@ def parse_info_line(line: str, perspective: chess.Color) -> InfoUpdate | None:
         if token == "depth" and index + 1 < len(tokens):
             depth = int(tokens[index + 1])
             index += 2
+        elif token == "seldepth" and index + 1 < len(tokens):
+            seldepth = int(tokens[index + 1])
+            index += 2
         elif token == "nodes" and index + 1 < len(tokens):
             nodes = int(tokens[index + 1])
+            index += 2
+        elif token == "nps" and index + 1 < len(tokens):
+            nps = int(tokens[index + 1])
+            index += 2
+        elif token == "time" and index + 1 < len(tokens):
+            time_ms = int(tokens[index + 1])
             index += 2
         elif token == "multipv" and index + 1 < len(tokens):
             multipv = int(tokens[index + 1])
@@ -118,6 +134,9 @@ def parse_info_line(line: str, perspective: chess.Color) -> InfoUpdate | None:
         multipv=multipv,
         score=chess.engine.PovScore(score, perspective),
         pv=pv,
+        seldepth=seldepth,
+        nps=nps,
+        time_ms=time_ms,
     )
 
 
@@ -183,7 +202,12 @@ def find_engine(explicit_path: str | Path | None = None) -> Path | None:
     if meipass:
         candidates.append(Path(meipass) / "engine" / "fairy-stockfish-x86-64.exe")
 
-    root = Path(__file__).resolve().parents[2]
+    # ``uci.py`` lives at ``<repo>/src/atomic_lab/engine/uci.py``, so the
+    # repository root is three levels up (parents[3]) — matching find_nnue.
+    # Using parents[2] pointed at ``<repo>/src`` and never matched the bundled
+    # ``assets/engine`` folder, so engine discovery silently fell back to cwd
+    # and returned None whenever the app was launched from another directory.
+    root = Path(__file__).resolve().parents[3]
     candidates.extend(
         [
             root / "assets" / "engine" / "fairy-stockfish-x86-64.exe",
@@ -246,15 +270,22 @@ def find_nnue(
     return None
 
 
-def verify_nnue(path: str | Path) -> Path:
+def verify_nnue(
+    path: str | Path,
+    cancel_event: threading.Event | None = None,
+) -> Path:
     network = Path(path).expanduser()
     if not network.is_file():
         raise NNUEVerificationError(f"Atomic NNUE network not found: {network}")
 
     digest = hashlib.sha256()
     with network.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        while chunk := stream.read(1024 * 1024):
+            if cancel_event is not None and cancel_event.is_set():
+                raise AnalysisCancelled("Fairy-Stockfish startup cancelled")
             digest.update(chunk)
+    if cancel_event is not None and cancel_event.is_set():
+        raise AnalysisCancelled("Fairy-Stockfish startup cancelled")
     actual = digest.hexdigest()
     if actual != NNUE_SHA256:
         raise NNUEVerificationError(
@@ -282,9 +313,14 @@ class UCIEngine:
         self._stderr_thread: threading.Thread | None = None
         self._options: dict[str, set[str]] = {}
 
-    def start(self) -> UCIEngine:
+    def start(
+        self,
+        cancel_event: threading.Event | None = None,
+    ) -> UCIEngine:
         if self._process is not None:
             return self
+        if cancel_event is not None and cancel_event.is_set():
+            raise AnalysisCancelled("Fairy-Stockfish startup cancelled")
         if not self.path.is_file():
             raise EngineError(f"Fairy-Stockfish executable not found: {self.path}")
 
@@ -294,7 +330,9 @@ class UCIEngine:
                 f"Atomic NNUE network not found. Expected {NNUE_FILENAME} beside "
                 f"Fairy-Stockfish or download it from {NNUE_DOWNLOAD_URL}"
             )
-        self.nnue_path = verify_nnue(network)
+        self.nnue_path = verify_nnue(network, cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            raise AnalysisCancelled("Fairy-Stockfish startup cancelled")
         self.nnue_sha256 = NNUE_SHA256
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -318,7 +356,7 @@ class UCIEngine:
 
         try:
             self._send("uci")
-            self._wait_for("uciok", timeout=10.0)
+            self._wait_for("uciok", timeout=10.0, cancel_event=cancel_event)
             variant_options = self._options.get("UCI_Variant", set())
             if "atomic" not in variant_options:
                 raise AtomicVariantError("Fairy-Stockfish does not advertise the atomic UCI variant")
@@ -331,26 +369,29 @@ class UCIEngine:
             self._send("setoption name Use NNUE value true")
             self._send("setoption name UCI_AnalyseMode value true")
             self._send("isready")
-            self._wait_for("readyok", timeout=10.0)
-            self._verify_nnue_runtime()
+            self._wait_for("readyok", timeout=10.0, cancel_event=cancel_event)
+            self._verify_nnue_runtime(cancel_event)
         except Exception:
             self.close()
             raise
         self.atomic_verified = True
         return self
 
-    def _verify_nnue_runtime(self) -> None:
+    def _verify_nnue_runtime(
+        self,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         self._send("position startpos")
         self._send("eval")
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                raise AnalysisCancelled("Fairy-Stockfish startup cancelled")
             remaining = max(0.01, deadline - time.monotonic())
             try:
-                line = self._lines.get(timeout=remaining)
-            except queue.Empty as exc:
-                raise NNUEVerificationError(
-                    "Fairy-Stockfish did not report an NNUE evaluation after loading the network"
-                ) from exc
+                line = self._lines.get(timeout=min(0.1, remaining))
+            except queue.Empty:
+                continue
             if line is None:
                 raise NNUEVerificationError(
                     "Fairy-Stockfish exited while verifying the NNUE network"
@@ -407,14 +448,21 @@ class UCIEngine:
             except (BrokenPipeError, OSError) as exc:
                 raise EngineError(f"Fairy-Stockfish communication failed: {exc}") from exc
 
-    def _wait_for(self, expected: str, timeout: float) -> None:
+    def _wait_for(
+        self,
+        expected: str,
+        timeout: float,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                raise AnalysisCancelled("Fairy-Stockfish startup cancelled")
             remaining = max(0.01, deadline - time.monotonic())
             try:
-                line = self._lines.get(timeout=remaining)
-            except queue.Empty as exc:
-                raise EngineError(f"Timed out waiting for Fairy-Stockfish '{expected}'") from exc
+                line = self._lines.get(timeout=min(0.1, remaining))
+            except queue.Empty:
+                continue
             if line is None:
                 raise EngineError("Fairy-Stockfish exited unexpectedly")
             if line == expected:
@@ -450,7 +498,17 @@ class UCIEngine:
         self._send("setoption name UCI_Variant value atomic")
         self._configure(settings)
         self._send(f"position fen {engine_fen}")
-        self._send(f"go depth {settings.depth} movetime {settings.movetime_ms}")
+        if settings.auto_depth:
+            command = (
+                "go infinite"
+                if settings.movetime_ms is None
+                else f"go movetime {settings.movetime_ms}"
+            )
+        elif settings.movetime_ms is None:
+            command = f"go depth {settings.depth}"
+        else:
+            command = f"go depth {settings.depth} movetime {settings.movetime_ms}"
+        self._send(command)
 
         while bestmove is None:
             if cancel_event is not None and cancel_event.is_set():
@@ -472,11 +530,13 @@ class UCIEngine:
                     current = updates.get(update.multipv)
                     if current is None or update.depth >= current.depth:
                         updates[update.multipv] = update
+                        best_update = updates.get(1)
                         if (
                             on_info is not None
                             and not cancelled
-                            and update.multipv == 1
-                            and update.depth >= 1
+                            and best_update is not None
+                            and best_update.depth >= 1
+                            and update.depth == best_update.depth
                         ):
                             partial_vars = tuple(
                                 EngineVariation(
@@ -484,16 +544,22 @@ class UCIEngine:
                                     score_white=upd.score,
                                     pv=legal_pv_prefix(board, upd.pv),
                                 )
-                                for mpv, upd in sorted(updates.items())[: settings.multipv]
+                                for mpv, upd in sorted(updates.items())
+                                if best_update is not None
+                                and upd.depth == best_update.depth
+                                and mpv <= settings.multipv
                                 if legal_pv_prefix(board, upd.pv)
                             )
                             if partial_vars:
                                 on_info(
                                     PositionAnalysis(
                                         fen=board.fen(),
-                                        depth=max(u.depth for u in updates.values()),
-                                        nodes=max(u.nodes for u in updates.values()),
+                                        depth=best_update.depth,
+                                        nodes=best_update.nodes,
                                         variations=partial_vars,
+                                        seldepth=best_update.seldepth,
+                                        nps=best_update.nps,
+                                        time_ms=best_update.time_ms,
                                     )
                                 )
             elif line.startswith("bestmove "):
@@ -650,13 +716,17 @@ class UCIEngine:
                 note="; ".join(detail),
             )
 
+        main_update = updates.get(1) or min(updates.values(), key=lambda update: update.multipv)
         return PositionAnalysis(
             fen=fen,
-            depth=max(update.depth for update in updates.values()),
-            nodes=max(update.nodes for update in updates.values()),
+            depth=main_update.depth,
+            nodes=main_update.nodes,
             variations=tuple(variations),
             analysis_complete=True,
             diagnostic=diagnostic,
+            seldepth=main_update.seldepth,
+            nps=main_update.nps,
+            time_ms=main_update.time_ms,
         )
 
     def stop(self) -> None:

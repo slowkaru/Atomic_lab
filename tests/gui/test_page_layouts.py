@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QRect
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QScrollArea
 
 from atomic_lab.gui.app import MainWindow
@@ -14,6 +15,7 @@ SUPPORTED_SIZES = [(960, 620), (1100, 720), (1260, 820), (1440, 900), (1600, 100
 # (navigation row, page attribute, status/eval widget attribute) for every tab
 # that renders a chessboard.
 BOARD_TABS = [
+    (3, "explore_page", "status_label"),
     (4, "review_page", "position_label"),
     (2, "training_page", "eval_label"),
 ]
@@ -101,5 +103,86 @@ def test_no_page_is_clipped_at_the_minimum_window_size(qtbot, tmp_path) -> None:
             qtbot.wait(20)
             page = window.page_stack.widget(row)
             assert page.minimumSizeHint().height() <= page.height() + 1, name
+    finally:
+        database.close()
+
+
+def test_sidebar_keeps_reference_width_and_all_navigation_entries(qtbot, tmp_path) -> None:
+    database, window = _open_window(qtbot, tmp_path)
+    try:
+        assert window.sidebar.width() == 228
+        assert window.navigation.count() == len(ALL_TABS)
+        assert window.navigation.iconSize().width() == 22
+
+        window.sidebar_toggle_button.click()
+        assert window.sidebar.width() == 56
+        window.sidebar_toggle_button.click()
+        assert window.sidebar.width() == 228
+    finally:
+        database.close()
+
+
+def test_explore_toolbar_scrolls_controls_without_obscuring_board(
+    qtbot, tmp_path
+) -> None:
+    database, window = _open_window(qtbot, tmp_path)
+    try:
+        window.navigation.setCurrentRow(3)
+        for width, height in ((960, 620), (1260, 820), (1600, 1000)):
+            window.resize(width, height)
+            qtbot.wait(30)
+            page = window.explore_page
+            toolbar = page.toolbar_scroll
+            scrollbar = toolbar.verticalScrollBar()
+
+            if (width, height) == (960, 620):
+                natural_maximum = toolbar.maximumHeight()
+                content_height = toolbar.widget().sizeHint().height()
+                toolbar.setMaximumHeight(max(1, content_height // 2))
+                qtbot.wait(20)
+                board_rect = _global_rect(page.board)
+                assert content_height > toolbar.viewport().height()
+                assert scrollbar.maximum() > scrollbar.minimum()
+                initial_scroll = scrollbar.value()
+                scrollbar.setValue(scrollbar.maximum())
+                qtbot.wait(20)
+                assert scrollbar.value() == scrollbar.maximum()
+                assert scrollbar.value() != initial_scroll
+                assert _global_rect(page.board) == board_rect
+                toolbar.setMaximumHeight(natural_maximum)
+                qtbot.wait(20)
+            board_rect = _global_rect(page.board)
+
+            for control in (page.fen_edit, page.load_fen_button):
+                toolbar.ensureWidgetVisible(control)
+                qtbot.wait(10)
+                assert _global_rect(toolbar.viewport()).contains(
+                    _global_rect(control)
+                ), (width, height, control.objectName())
+                assert _global_rect(page.board) == board_rect
+
+            sidebar = page.findChild(QScrollArea, "ExplorerResultsScroll")
+            assert sidebar is not None
+            assert not board_rect.intersects(_global_rect(toolbar)), (width, height)
+            assert not board_rect.intersects(_global_rect(sidebar)), (width, height)
+            assert not board_rect.intersects(_global_rect(page.status_label)), (
+                width,
+                height,
+            )
+    finally:
+        database.close()
+
+
+def test_initial_window_size_uses_available_screen_geometry(qtbot, tmp_path) -> None:
+    database, window = _open_window(qtbot, tmp_path)
+    try:
+        screen = QGuiApplication.primaryScreen()
+        assert screen is not None
+        available = screen.availableGeometry()
+        expected_width = min(1680, max(960, available.width() - 40))
+        expected_height = min(960, max(620, available.height() - 40))
+
+        assert window.width() == expected_width
+        assert window.height() == expected_height
     finally:
         database.close()

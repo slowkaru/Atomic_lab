@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 
 import chess
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot, Qt
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QShowEvent
 from PySide6.QtWidgets import (
     QCompleter,
     QHBoxLayout,
@@ -47,6 +49,7 @@ from atomic_lab.gui.evaluation_bar import EvaluationBar
 from atomic_lab.gui.layout_parts import board_column, page_root, scrollable_sidebar, section_label
 from atomic_lab.gui.theme import CLASSIFICATION_COLORS
 from atomic_lab.gui.wheel_safe import WheelSafeComboBox, WheelSafeSpinBox
+from atomic_lab.gui.workers import run_async
 from atomic_lab.review.pgn import PGNError, parse_pgn
 from atomic_lab.storage.database import Database
 from atomic_lab.storage.repositories import (
@@ -65,6 +68,8 @@ from atomic_lab.training.service import (
     PlayerQuizResult,
     TrainingService,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 
 class _TrainingWorkerSignals(QObject):
@@ -93,6 +98,7 @@ class TrainingPage(QWidget):
     open_in_analysis = Signal(str, object)
     open_source_game_in_analysis = Signal(str, int, object)
     open_in_review = Signal(int, int)
+    quiz_attempt_recorded = Signal()
 
     def __init__(
         self,
@@ -110,6 +116,9 @@ class TrainingPage(QWidget):
         self.games = GameRepository(database)
         self.settings_repo = SettingsRepository(database)
         self.engine_service = AsyncEngineService(engine_path) if engine_path is not None else None
+        if self.engine_service is not None:
+            service = self.engine_service
+            self.destroyed.connect(lambda _obj=None, service=service: service.close())
 
         self.queue: list[QuizRecord] = []
         self.current_quiz: QuizRecord | None = None
@@ -134,15 +143,21 @@ class TrainingPage(QWidget):
         self.cancel_event = threading.Event()
         self._worker: _TrainingWorker | None = None
         self._generating = False
+        self._shutting_down = False
+        self._player_suggestions: tuple[str, ...] | None = None
+        self._player_suggestions_generation = 0
+        self._player_suggestions_in_flight: int | None = None
+        self._player_suggestions_failed_generation: int | None = None
         self._request: AnalysisRequest | None = None
         self._request_callback: Callable[[PositionAnalysis], None] | None = None
         self._request_fen = ""
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(75)
         self._poll_timer.timeout.connect(self._poll_analysis)
+        # Optional performance instrumentation (set by MainWindow if enabled)
+        self._perf_operation_timer = None
 
         self._build_ui()
-        self._refresh_player_suggestions()
         self._refresh_history()
 
     def _build_ui(self) -> None:
@@ -169,6 +184,14 @@ class TrainingPage(QWidget):
         self.username_edit.setPlaceholderText("Lichess username (player_mistakes)")
         self.username_edit.setMaximumWidth(220)
         self.username_edit.hide()
+        self.player_suggestions_status = QLabel(
+            "Player names load when Training opens."
+        )
+        self.player_suggestions_status.setObjectName("Muted")
+        self.player_suggestions_status.setWordWrap(True)
+        self.player_suggestions_status.hide()
+        self.retry_player_suggestions_button = QPushButton("Retry")
+        self.retry_player_suggestions_button.hide()
         self.generate_button = QPushButton("Generate quizzes")
         self.next_button = QPushButton("Next quiz")
         self.next_button.setEnabled(False)
@@ -185,6 +208,8 @@ class TrainingPage(QWidget):
         controls.addWidget(QLabel("Quiz moves"))
         controls.addWidget(self.quiz_moves_spin)
         controls.addWidget(self.username_edit)
+        controls.addWidget(self.player_suggestions_status)
+        controls.addWidget(self.retry_player_suggestions_button)
         controls.addWidget(self.generate_button)
         controls.addWidget(self.next_button)
         controls.addWidget(self.review_button)
@@ -324,6 +349,13 @@ class TrainingPage(QWidget):
         self.board.move_played.connect(self._on_move_played)
         self.move_history.currentRowChanged.connect(self._navigate_move_history)
         self.mode.currentTextChanged.connect(self._mode_changed)
+        self.retry_player_suggestions_button.clicked.connect(
+            self._retry_player_suggestions
+        )
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802 - Qt override
+        super().showEvent(event)
+        self._refresh_player_suggestions()
 
     def _engine_settings(self) -> EngineSettings:
         return EngineSettings(
@@ -335,11 +367,112 @@ class TrainingPage(QWidget):
         )
 
     def _refresh_player_suggestions(self) -> None:
-        players = self.imports.distinct_players(limit=50)
+        if self._shutting_down or self._player_suggestions is not None:
+            return
+        generation = self._player_suggestions_generation
+        if (
+            self._player_suggestions_in_flight is not None
+            or self._player_suggestions_failed_generation == generation
+        ):
+            return
+
+        self._player_suggestions_in_flight = generation
+        self.retry_player_suggestions_button.setEnabled(False)
+        self.retry_player_suggestions_button.hide()
+        self.player_suggestions_status.setText("Loading player names...")
+        if self.mode.currentText() == "player_mistakes":
+            self.player_suggestions_status.show()
+
+        database = self.database
+        imports = self.imports
+
+        def load_suggestions() -> list[str]:
+            with database.read_connection() as connection:
+                return imports.distinct_players(
+                    limit=50,
+                    connection=connection,
+                )
+
+        run_async(
+            load_suggestions,
+            lambda players: self._player_suggestions_loaded(
+                generation, players
+            ),
+            lambda message: self._player_suggestions_failed(
+                generation, message
+            ),
+            context=self,
+        )
+
+    def _apply_player_suggestions(self, players: tuple[str, ...]) -> None:
         if players:
-            completer = QCompleter(players, self.username_edit)
+            completer = QCompleter(list(players), self.username_edit)
             completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
             self.username_edit.setCompleter(completer)
+            self.player_suggestions_status.setText("")
+        else:
+            self.username_edit.setCompleter(None)
+            self.player_suggestions_status.setText("No player names found.")
+        self.retry_player_suggestions_button.hide()
+        self.retry_player_suggestions_button.setEnabled(True)
+        if self.mode.currentText() == "player_mistakes":
+            self.player_suggestions_status.show()
+
+    def _player_suggestions_loaded(
+        self, generation: int, players: object
+    ) -> None:
+        if self._player_suggestions_in_flight == generation:
+            self._player_suggestions_in_flight = None
+        if self._shutting_down:
+            return
+        if generation != self._player_suggestions_generation:
+            if self.isVisible():
+                self._refresh_player_suggestions()
+            return
+        if not isinstance(players, list) or not all(
+            isinstance(player, str) for player in players
+        ):
+            self._player_suggestions_failed(
+                generation, "The player lookup returned invalid data."
+            )
+            return
+        self._player_suggestions = tuple(players)
+        self._player_suggestions_failed_generation = None
+        self._apply_player_suggestions(self._player_suggestions)
+
+    def _player_suggestions_failed(self, generation: int, message: str) -> None:
+        if self._player_suggestions_in_flight == generation:
+            self._player_suggestions_in_flight = None
+        if self._shutting_down:
+            return
+        if generation != self._player_suggestions_generation:
+            if self.isVisible():
+                self._refresh_player_suggestions()
+            return
+        self._player_suggestions_failed_generation = generation
+        LOGGER.error("Could not load training player suggestions: %s", message)
+        self.player_suggestions_status.setText(
+            f"Could not load player names: {message}"
+        )
+        self.retry_player_suggestions_button.setEnabled(True)
+        self.retry_player_suggestions_button.setVisible(
+            self.mode.currentText() == "player_mistakes"
+        )
+        if self.mode.currentText() == "player_mistakes":
+            self.player_suggestions_status.show()
+
+    def invalidate_player_suggestions(self) -> None:
+        self._player_suggestions_generation += 1
+        self._player_suggestions = None
+        self._player_suggestions_failed_generation = None
+        self.username_edit.setCompleter(None)
+        self.player_suggestions_status.setText("Loading player names...")
+        if self.isVisible():
+            self._refresh_player_suggestions()
+
+    def _retry_player_suggestions(self) -> None:
+        self._player_suggestions_failed_generation = None
+        self._refresh_player_suggestions()
 
     def _selected_scope(self) -> str:
         text = self.mistake_scope.currentText()
@@ -351,17 +484,25 @@ class TrainingPage(QWidget):
 
     def _mode_changed(self, text: str) -> None:
         self.username_edit.setVisible(text == "player_mistakes")
+        self.player_suggestions_status.setVisible(text == "player_mistakes")
+        self.retry_player_suggestions_button.setVisible(
+            text == "player_mistakes"
+            and self._player_suggestions_failed_generation
+            == self._player_suggestions_generation
+        )
         self.mistake_scope.setEnabled(text in {"mistakes", "recurring", "daily"})
         if text == "player_mistakes":
             self._refresh_player_suggestions()
 
     def refresh_quizzes(self, username: str | None = None) -> None:
-        self._refresh_player_suggestions()
         self._refresh_history()
         if username:
             self.username_edit.setText(username)
 
     def _generate(self) -> None:
+        # Phase 10K.2: central shutdown gate.
+        if self._shutting_down:
+            return
         mode = self.mode.currentText()
         if mode == "lichess":
             self._generate_lichess()
@@ -424,6 +565,9 @@ class TrainingPage(QWidget):
         self.board.set_interactive(True)
 
     def _analyze_player_games_async(self, username: str, *, color: str | None, count: int) -> None:
+        # Phase 10K.2: central shutdown gate.
+        if self._shutting_down:
+            return
         if self._generating or self.engine_path is None:
             return
         settings = self._engine_settings()
@@ -480,6 +624,9 @@ class TrainingPage(QWidget):
             f"{status} • analyzed {result.games_analyzed} games • "
             f"found {result.mistakes_found} mistakes • {len(result.quizzes)} quizzes ready"
         )
+        # Phase 10K.2: suppress follow-up work when shutdown has started.
+        if self._shutting_down:
+            return
         if self.queue:
             self._show_next()
         else:
@@ -487,6 +634,9 @@ class TrainingPage(QWidget):
             self.board.set_interactive(True)
 
     def _generate_lichess(self) -> None:
+        # Phase 10K.2: central shutdown gate.
+        if self._shutting_down:
+            return
         if self._generating:
             return
         if self.engine_path is None:
@@ -541,6 +691,9 @@ class TrainingPage(QWidget):
         self.queue = result.quizzes
         status = "Cancelled" if result.cancelled else "Complete"
         self.corpus_status.setText(f"{status} • created {len(result.quizzes)} Lichess quizzes")
+        # Phase 10K.2: suppress follow-up work when shutdown has started.
+        if self._shutting_down:
+            return
         if self.queue:
             self._show_next()
         else:
@@ -558,13 +711,27 @@ class TrainingPage(QWidget):
         self.cancel_button.setEnabled(False)
         self.progress_bar.hide()
         self.corpus_status.setText(f"Failed • {message}")
+        # Phase 10K.2: suppress dialogs when shutdown has started.
+        if self._shutting_down:
+            return
         QMessageBox.warning(self, "Training generation failed", message)
 
     def is_generating(self) -> bool:
-        return self._generating
+        return self._generating or (
+            self.engine_service is not None
+            and self.engine_service.shutdown_pending()
+        )
 
     def cancel(self) -> None:
         self._cancel()
+
+    def notify_shutdown(self) -> None:
+        """Phase 10K.2: set the shutdown gate so no new workers can be launched."""
+        self._shutting_down = True
+        self.cancel_event.set()
+        self._stop_engine_analysis()
+        if self.engine_service is not None:
+            self.engine_service.close()
 
     def _cancel(self) -> None:
         self.cancel_event.set()
@@ -668,6 +835,7 @@ class TrainingPage(QWidget):
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
         self.board.set_threat_arrows(None)
+        self.board.set_best_move_arrow(None)
         self.board.set_hint_square(None)
         self.board.set_last_move(None)
         self.board.set_review_info()
@@ -770,6 +938,7 @@ class TrainingPage(QWidget):
         self.board.set_hint_square(None)
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
+        self.board.set_best_move_arrow(None)
         self.board.set_threat_arrows(None)
         self.board.set_review_info()
         self._sync_board_and_history()
@@ -793,6 +962,7 @@ class TrainingPage(QWidget):
                 self.answered = True
                 if answer.correct:
                     self.quiz_completed = True
+                    self.service.mark_quiz_completed(self.current_quiz.id)
                     stats = self.service.statistics()
                     self.prompt.setText(
                         f"Congratulations! {record.san} is the best move (score {answer.score})! "
@@ -811,6 +981,7 @@ class TrainingPage(QWidget):
                         "Incorrect. Use '← Try Again' to retry, or 'Hint' to reveal the engine's suggested move."
                     )
                 self._refresh_history()
+                self.quiz_attempt_recorded.emit()
             else:
                 self.prompt.setText(f"Played {record.san}.")
             return
@@ -950,10 +1121,20 @@ class TrainingPage(QWidget):
         self._display_position_analysis(after)
 
         if quiz_turn and self.current_quiz is not None and not self.quiz_completed and not self.quiz_failed:
+            # The engine could not reliably evaluate this move: it is not graded at
+            # all, so the quiz stays active and the learner is never told they failed.
+            if assessment.classification == "analysis_incomplete":
+                self.prompt.setText(
+                    "Fairy-Stockfish could not fully evaluate this move, so it is not graded. "
+                    "Try again or play another move."
+                )
+                return
             is_best_at_start = ply == 1 and move_uci == self.current_quiz.best_move
             replayed_mistake = ply == 1 and move_uci == self.current_quiz.played_move
+            # Grade purely by the move's real quality (best/good are both correct);
+            # a Good alternative is never failed just for not matching the top move.
             move_ok = is_best_at_start or (
-                not replayed_mistake and assessment.classification in {"best", "good"} and assessment.eval_loss <= 20
+                not replayed_mistake and assessment.classification in {"best", "good"}
             )
             if move_ok:
                 self.player_moves_done += 1
@@ -965,8 +1146,9 @@ class TrainingPage(QWidget):
                     expected_fen = after.fen
                     self._awaiting_engine_reply = True
                     self.board.set_interactive(False)
+                    label = "Best move" if assessment.classification == "best" else "Good move"
                     self.prompt.setText(
-                        f"Good move ({self.player_moves_done}/{self.target_player_moves})! Engine is replying…"
+                        f"{label} ({self.player_moves_done}/{self.target_player_moves})! Engine is replying…"
                     )
                     QTimer.singleShot(
                         120,
@@ -991,6 +1173,7 @@ class TrainingPage(QWidget):
             self.attempt_recorded = True
             self.active_attempt_id = res.attempt_id
             self._refresh_history()
+            self.quiz_attempt_recorded.emit()
         elif update_attempt and self.active_attempt_id is not None:
             self.quizzes.update_attempt_review(
                 self.active_attempt_id,
@@ -1014,24 +1197,46 @@ class TrainingPage(QWidget):
         self.answered = True
         if self.current_quiz is not None and not self.attempt_recorded:
             first_uci = self.session.records[0].move_uci if self.session and self.session.records else assessment.played_move
+            # Record the move's real quality (best or good); a good alternative must
+            # not be stored as if it were the engine's top move.
+            first_assessment = self._move_assessments.get(1)
+            first_classification = (
+                first_assessment.classification if first_assessment is not None else assessment.classification
+            )
+            if first_classification not in {"best", "good"}:
+                first_classification = "good"
             res = self.service.answer(
                 self.current_quiz.id,
                 first_uci,
-                eval_loss=0,
-                classification="best",
+                eval_loss=first_assessment.eval_loss if first_assessment is not None else 0,
+                classification=first_classification,
                 used_hint=self.used_hint,
             )
             self.attempt_recorded = True
             self.active_attempt_id = res.attempt_id
             self._refresh_history()
+            self.quiz_attempt_recorded.emit()
+        # Persist completion against the puzzle's stable identity so it never
+        # reappears, even after restarting the application.
+        if self.current_quiz is not None:
+            self.service.mark_quiz_completed(self.current_quiz.id)
         stats = self.service.statistics()
-        # Feature 5: never auto-reveal the engine's move once the quiz is solved.
+        # Feature 5: never auto-reveal the engine's move once the quiz is solved. The
+        # blue best-move arrow set for a Good alternative is deliberately kept: it is
+        # positive feedback for a correct-but-not-top move, not a hint for an unsolved
+        # puzzle (a plain Best move never sets it in the first place).
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
         self.board.set_threat_arrows(None)
         self.play_vs_computer_btn.setEnabled(self.engine_service is not None)
+        good_alternative = (
+            assessment.classification == "good"
+            and bool(assessment.best_move)
+            and assessment.played_move != assessment.best_move
+        )
+        headline = "Good move!" if good_alternative else "Congratulations!"
         self.prompt.setText(
-            f"Congratulations! Quiz solved in {self.player_moves_done} move(s)! "
+            f"{headline} Quiz solved in {self.player_moves_done} move(s)! "
             f"Current streak: {stats.current_streak} (Best: {stats.best_streak}). "
             f"Enable 'Play vs Computer' or click 'Next quiz'."
         )
@@ -1051,6 +1256,7 @@ class TrainingPage(QWidget):
             self.attempt_recorded = True
             self.active_attempt_id = res.attempt_id
             self._refresh_history()
+            self.quiz_attempt_recorded.emit()
         self._apply_assessment_to_ui(assessment, update_prompt=False, show_threat=True)
         self._arm_try_again(max(0, self.session.ply - 1) if self.session is not None else 0)
         self.play_vs_computer_btn.setEnabled(self.engine_service is not None)
@@ -1070,24 +1276,35 @@ class TrainingPage(QWidget):
             return
         self.quiz_moves = [(rec.move_uci, "") for rec in self.session.records]
         self._sync_board_and_history()
-        # The opponent's reply replaces any prior threat arrow on the board.
+        # The opponent's reply replaces any prior threat / best-move arrow on the
+        # board, so no arrow is ever left pointing at a stale position.
         self.board.set_threat_arrows(None)
+        self.board.set_best_move_arrow(None)
         if record.explosion_squares:
             self.board.show_explosion(record.explosion_squares)
         if during_quiz:
             if self.session.board.is_game_over():
                 if self.current_quiz is not None and not self.attempt_recorded:
                     first_uci = self.session.records[0].move_uci
+                    first_assessment = self._move_assessments.get(1)
+                    first_classification = (
+                        first_assessment.classification if first_assessment is not None else "best"
+                    )
+                    if first_classification not in {"best", "good"}:
+                        first_classification = "good"
                     res = self.service.answer(
                         self.current_quiz.id,
                         first_uci,
-                        eval_loss=0,
-                        classification="best",
+                        eval_loss=first_assessment.eval_loss if first_assessment is not None else 0,
+                        classification=first_classification,
                         used_hint=self.used_hint,
                     )
                     self.attempt_recorded = True
                     self.active_attempt_id = res.attempt_id
                     self._refresh_history()
+                    self.quiz_attempt_recorded.emit()
+                if self.current_quiz is not None:
+                    self.service.mark_quiz_completed(self.current_quiz.id)
                 self.quiz_completed = True
                 self.answered = True
                 stats = self.service.statistics()
@@ -1163,21 +1380,30 @@ class TrainingPage(QWidget):
             classification=assessment.classification,
             eval_loss=assessment.eval_loss,
         )
-        # Feature 5: Training feedback never auto-draws the engine's move. The best
-        # move is only rendered when the learner asks for a hint explicitly, so no
-        # solution / continuation arrow is pushed onto the board here.
+        # A Good move that is not the engine's top choice is still correct: show it
+        # positively and mark the engine's preferred move with a distinct BLUE arrow
+        # (never the red threat arrow, and never auto-playing it). Incorrect moves may
+        # show the opponent's genuine reply as a red threat arrow instead.
+        is_good_alternative = (
+            assessment.classification == "good"
+            and bool(assessment.best_move)
+            and assessment.played_move != assessment.best_move
+        )
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
-        # Feature 1: an incorrect move may show the opponent's genuine reply as a
-        # red threat arrow. This is the engine's own candidate, never the played
-        # move nor the puzzle solution, and never invented when the position is
-        # quiet. Correct moves keep the board clear of arrows.
+        self.board.set_best_move_arrow(assessment.best_move if is_good_alternative else None)
         self.board.set_threat_arrows(self._opponent_threat_arrows(assessment) if show_threat else None)
         if update_prompt:
             if assessment.classification == "best":
                 self.prompt.setText(
                     f"Best move! {assessment.played_move} keeps evaluation {score / 100:+.2f}. "
                     f"Continue playing or click Next quiz."
+                )
+            elif is_good_alternative:
+                self.prompt.setText(
+                    f"Good move! {assessment.played_move} is a strong alternative "
+                    f"(loss {assessment.eval_loss} cp). The blue arrow shows the engine's "
+                    f"top choice — keep playing or continue the sequence."
                 )
             else:
                 self.prompt.setText(
@@ -1187,6 +1413,11 @@ class TrainingPage(QWidget):
         if assessment.classification == "best":
             self.explanation.setPlainText(
                 f"Best move ({assessment.played_move}). Evaluation loss {assessment.eval_loss} cp."
+            )
+        elif is_good_alternative:
+            self.explanation.setPlainText(
+                f"Good alternative ({assessment.played_move}). Evaluation loss {assessment.eval_loss} cp. "
+                f"The blue arrow marks the engine's best move ({assessment.best_move})."
             )
         else:
             self.explanation.setPlainText(
@@ -1210,31 +1441,33 @@ class TrainingPage(QWidget):
         self._poll_timer.start()
 
     def _poll_analysis(self) -> None:
-        if self._request is None:
+        timer = self._perf_operation_timer
+        with timer.measure("training._poll_analysis") if timer is not None else nullcontext():
+            if self._request is None:
+                self._poll_timer.stop()
+                return
+            if not self._request.future.done():
+                partial = self._request.get_partial()
+                if partial is not None and self.session is not None and partial.fen == self.session.fen():
+                    if partial.variations:
+                        score = score_to_white(partial.best_variation.score_white)
+                        self.evaluation_bar.set_score(score)
+                        self.eval_label.setText(f"Evaluation: {score / 100:+.2f} • Depth {partial.depth}…")
+                return
+            request = self._request
+            callback = self._request_callback
+            self._request = None
+            self._request_callback = None
             self._poll_timer.stop()
-            return
-        if not self._request.future.done():
-            partial = self._request.get_partial()
-            if partial is not None and self.session is not None and partial.fen == self.session.fen():
-                if partial.variations:
-                    score = score_to_white(partial.best_variation.score_white)
-                    self.evaluation_bar.set_score(score)
-                    self.eval_label.setText(f"Evaluation: {score / 100:+.2f} • Depth {partial.depth}…")
-            return
-        request = self._request
-        callback = self._request_callback
-        self._request = None
-        self._request_callback = None
-        self._poll_timer.stop()
-        try:
-            result = request.future.result()
-        except (AnalysisCancelled, EngineError):
-            return
-        except Exception as exc:
-            self.eval_label.setText(f"Engine error: {exc}")
-            return
-        if callback is not None:
-            callback(result)
+            try:
+                result = request.future.result()
+            except (AnalysisCancelled, EngineError):
+                return
+            except Exception as exc:
+                self.eval_label.setText(f"Engine error: {exc}")
+                return
+            if callback is not None:
+                callback(result)
 
     def _stop_engine_analysis(self) -> None:
         if self._request is not None and self.engine_service is not None:
@@ -1251,6 +1484,7 @@ class TrainingPage(QWidget):
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
         self.board.set_hint_square(None)
+        self.board.set_best_move_arrow(None)
         self.board.set_threat_arrows(None)
         self.board.set_review_info()
         self._sync_board_and_history()
@@ -1264,6 +1498,7 @@ class TrainingPage(QWidget):
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
         self.board.set_hint_square(None)
+        self.board.set_best_move_arrow(None)
         self.board.set_threat_arrows(None)
         self.board.set_review_info()
         self._sync_board_and_history()
@@ -1309,6 +1544,7 @@ class TrainingPage(QWidget):
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
         self.board.set_hint_square(None)
+        self.board.set_best_move_arrow(None)
         self.board.set_threat_arrows(None)
         self.board.set_review_info()
         self.class_label.setText("Classification: —")
@@ -1343,6 +1579,7 @@ class TrainingPage(QWidget):
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
         self.board.set_hint_square(None)
+        self.board.set_best_move_arrow(None)
         self.board.set_threat_arrows(None)
         self.board.set_review_info()
         self.class_label.setText("Classification: —")
@@ -1362,6 +1599,7 @@ class TrainingPage(QWidget):
         self.board.set_best_move(None)
         self.board.set_secondary_arrow(None)
         self.board.set_hint_square(None)
+        self.board.set_best_move_arrow(None)
         self.board.set_threat_arrows(None)
         self.board.set_review_info()
         self._sync_board_and_history()
@@ -1419,9 +1657,10 @@ class TrainingPage(QWidget):
         board = self.session.board
         if move not in board.legal_moves:
             return
-        # Feature 3: an explicit hint replaces any threat arrow so only the
-        # solution (origin square, then origin -> destination) is shown.
+        # Feature 3: an explicit hint replaces any threat arrow / blue best-move
+        # arrow so only the solution (origin square, then origin -> destination) is shown.
         self.board.set_threat_arrows(None)
+        self.board.set_best_move_arrow(None)
         if self.hint_level == 0:
             self.hint_level = 1
             self.board.set_hint_square(move.from_square)
@@ -1477,15 +1716,16 @@ class TrainingPage(QWidget):
                 if game is not None and game.pgn.strip():
                     return (game.pgn, move.ply)
         if quiz.source_position_id is not None:
-            row = self.database.connection.execute(
-                """
-                SELECT g.analyzed_game_id, g.pgn AS imported_pgn, p.ply
-                FROM imported_positions p
-                JOIN imported_games g ON g.id = p.game_id
-                WHERE p.id = ?
-                """,
-                (quiz.source_position_id,),
-            ).fetchone()
+            with self.database.shared_read() as connection:
+                row = connection.execute(
+                    """
+                    SELECT g.analyzed_game_id, g.pgn AS imported_pgn, p.ply
+                    FROM imported_positions p
+                    JOIN imported_games g ON g.id = p.game_id
+                    WHERE p.id = ?
+                    """,
+                    (quiz.source_position_id,),
+                ).fetchone()
             if row is not None:
                 pgn_text: str | None = None
                 if row["analyzed_game_id"] is not None:
@@ -1515,15 +1755,16 @@ class TrainingPage(QWidget):
             if move is not None:
                 return (move.game_id, move.ply)
         if quiz.source_position_id is not None:
-            row = self.database.connection.execute(
-                """
-                SELECT g.analyzed_game_id, p.ply
-                FROM imported_positions p
-                JOIN imported_games g ON g.id = p.game_id
-                WHERE p.id = ?
-                """,
-                (quiz.source_position_id,),
-            ).fetchone()
+            with self.database.shared_read() as connection:
+                row = connection.execute(
+                    """
+                    SELECT g.analyzed_game_id, p.ply
+                    FROM imported_positions p
+                    JOIN imported_games g ON g.id = p.game_id
+                    WHERE p.id = ?
+                    """,
+                    (quiz.source_position_id,),
+                ).fetchone()
             if row is not None and row["analyzed_game_id"] is not None:
                 return (int(row["analyzed_game_id"]), int(row["ply"]))
         return None
@@ -1593,6 +1834,7 @@ class TrainingPage(QWidget):
         )
         self.explanation.setPlainText(result.explanation)
         self._refresh_history()
+        self.quiz_attempt_recorded.emit()
 
     def _refresh_history(self) -> None:
         stats = self.service.statistics()

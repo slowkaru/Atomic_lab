@@ -42,6 +42,9 @@ def test_parse_info_line_extracts_multipv_score_and_pv() -> None:
     assert update.multipv == 2
     assert update.score.white().cp == 35
     assert update.pv == ("e7e5", "g1f3")
+    assert update.seldepth == 18
+    assert update.nps == 5000
+    assert update.time_ms == 200
 
 
 def test_parse_info_line_ignores_non_info_lines() -> None:
@@ -57,16 +60,137 @@ def test_parse_option_preserves_multiword_names() -> None:
 
 def test_engine_settings_validate_ranges() -> None:
     assert EngineSettings(multipv=10).multipv == 10
+    assert EngineSettings(auto_depth=True, movetime_ms=None).auto_depth
     with pytest.raises(ValueError):
         EngineSettings(multipv=11)
     with pytest.raises(ValueError):
         EngineSettings(depth=0)
     with pytest.raises(ValueError):
         EngineSettings(hash_mb=0)
+    with pytest.raises(ValueError):
+        EngineSettings(movetime_ms=0)
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected_go"),
+    (
+        (EngineSettings(auto_depth=True, movetime_ms=2_000), "go movetime 2000"),
+        (EngineSettings(auto_depth=True, movetime_ms=None), "go infinite"),
+        (EngineSettings(depth=6, movetime_ms=2_000), "go depth 6 movetime 2000"),
+        (EngineSettings(depth=6, movetime_ms=None), "go depth 6"),
+    ),
+)
+def test_search_uses_auto_or_fixed_limits(settings, expected_go, monkeypatch) -> None:
+    engine = UCIEngine(ENGINE_PATH)
+    commands: list[str] = []
+    monkeypatch.setattr(engine, "_send", commands.append)
+    monkeypatch.setattr(engine, "_configure", lambda _settings: None)
+    engine._lines.put(
+        "info depth 3 seldepth 4 multipv 1 score cp 20 nodes 100 nps 2000 time 50 pv e2e4"
+    )
+    engine._lines.put("bestmove e2e4")
+
+    engine._run_search(
+        chess.variant.AtomicBoard(),
+        chess.variant.AtomicBoard().fen(),
+        settings,
+        None,
+        None,
+    )
+
+    assert expected_go in commands
+
+
+def test_search_streams_secondary_multipv_at_current_depth(monkeypatch) -> None:
+    engine = UCIEngine(ENGINE_PATH)
+    monkeypatch.setattr(engine, "_send", lambda _command: None)
+    monkeypatch.setattr(engine, "_configure", lambda _settings: None)
+    engine._lines.put(
+        "info depth 5 seldepth 7 multipv 1 score cp 20 nodes 100 nps 2000 time 50 pv g1f3"
+    )
+    engine._lines.put(
+        "info depth 5 seldepth 7 multipv 2 score cp 10 nodes 100 nps 2000 time 50 pv e2e4"
+    )
+    engine._lines.put("bestmove g1f3")
+    updates = []
+
+    engine._run_search(
+        chess.variant.AtomicBoard(),
+        chess.variant.AtomicBoard().fen(),
+        EngineSettings(multipv=2),
+        None,
+        updates.append,
+    )
+
+    assert len(updates) == 2
+    assert [line.multipv for line in updates[-1].variations] == [1, 2]
+
+
+@pytest.mark.engine
+@pytest.mark.skipif(not ENGINE_PATH.exists(), reason="Fairy-Stockfish binary is not installed")
+def test_real_engine_auto_depth_streams_and_returns_uci_metrics() -> None:
+    updates = []
+    settings = EngineSettings(
+        auto_depth=True, depth=30, movetime_ms=900, threads=1, hash_mb=16, multipv=2
+    )
+
+    with UCIEngine(ENGINE_PATH) as engine:
+        result = engine.analyse(
+            chess.variant.AtomicBoard().fen(),
+            settings,
+            on_info=updates.append,
+        )
+
+    assert updates
+    assert max(update.depth for update in updates) > 1
+    assert result.depth >= 1
+    assert result.time_ms > 0
+    assert result.nps > 0
+    assert result.seldepth > 0
+
+
+@pytest.mark.engine
+@pytest.mark.skipif(not ENGINE_PATH.exists(), reason="Fairy-Stockfish binary is not installed")
+def test_real_engine_auto_infinite_search_cancels_cleanly() -> None:
+    cancel = threading.Event()
+    updates = []
+    settings = EngineSettings(auto_depth=True, movetime_ms=None, multipv=1)
+
+    with UCIEngine(ENGINE_PATH) as engine:
+        timer = threading.Timer(0.25, cancel.set)
+        timer.start()
+        started = time.monotonic()
+        try:
+            with pytest.raises(AnalysisCancelled):
+                engine.analyse(
+                    chess.variant.AtomicBoard().fen(),
+                    settings,
+                    cancel,
+                    on_info=updates.append,
+                )
+        finally:
+            timer.join()
+
+    assert updates
+    assert time.monotonic() - started < 3.0
 
 
 def test_find_engine_uses_bundled_official_binary() -> None:
     assert find_engine(ENGINE_PATH) == ENGINE_PATH
+
+
+def test_find_engine_discovers_bundled_engine_from_any_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Regression: discovery must not depend on the process working directory.
+    # uci.py previously searched <repo>/src/assets, so launching the app from a
+    # different cwd returned None and left the Analysis button disabled with no
+    # evaluation. The bundled engine must be found relative to the source tree.
+    monkeypatch.delattr(sys, "_MEIPASS", raising=False)
+    monkeypatch.delenv("ATOMIC_LAB_ENGINE", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    assert find_engine() == ENGINE_PATH.resolve()
 
 
 def test_find_engine_prefers_frozen_bundle_over_cwd(
@@ -218,6 +342,23 @@ def test_async_service_cancels_previous_request() -> None:
 def test_missing_engine_has_clear_error(tmp_path: Path) -> None:
     with pytest.raises(EngineError):
         UCIEngine(tmp_path / "missing.exe").start()
+
+
+def test_uci_handshake_wait_is_cancellable() -> None:
+    cancel = threading.Event()
+    timer = threading.Timer(0.05, cancel.set)
+    timer.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(AnalysisCancelled):
+            UCIEngine(ENGINE_PATH)._wait_for(
+                "uciok",
+                timeout=10.0,
+                cancel_event=cancel,
+            )
+    finally:
+        timer.join()
+    assert time.monotonic() - started < 1.0
 
 
 @pytest.mark.engine

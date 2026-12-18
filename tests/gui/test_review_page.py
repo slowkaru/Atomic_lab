@@ -9,6 +9,7 @@ from PySide6.QtTest import QTest
 
 from atomic_lab.ai.credentials import CredentialStore
 from atomic_lab.domain.game import GameSession
+from atomic_lab.domain.rules import board_from_fen
 from atomic_lab.gui.eval_graph import EvalPoint, EvaluationGraphWidget
 from atomic_lab.gui.review_page import ReviewPage
 from atomic_lab.review.pgn import export_session
@@ -131,6 +132,70 @@ def test_review_page_timeline_graph_arrows_and_practice_flow(qtbot, tmp_path: Pa
         assert quiz.best_move == "d7d5"
         assert quiz.played_move == "e7e5"
         assert quiz.mistake_category == "king_explosion_risk"
+
+
+def test_review_graph_uses_position_turn_for_black_to_move_start(
+    qtbot, tmp_path: Path
+) -> None:
+    start = chess.variant.AtomicBoard()
+    start.push_uci("e2e4")
+    session = GameSession(start)
+    first = session.play("e7e5")
+    second = session.play("g1f3")
+    pgn = export_session(session, white="Alice", black="Bob", result="*")
+
+    with Database(tmp_path / "review_black_to_move_start.db") as database:
+        database.migrate()
+        game_id = GameRepository(database).create(
+            "Alice", "Bob", "*", session.initial_fen, pgn, "review"
+        )
+        moves = MoveRepository(database)
+        moves.add(
+            game_id=game_id,
+            ply=1,
+            position_fen=first.before_fen,
+            move_uci=first.move_uci,
+            san=first.san,
+            best_move=first.move_uci,
+            eval_before=250,
+            eval_after=-100,
+            eval_loss=0,
+            variations=[],
+            explanation="",
+            classification="best",
+            category=None,
+        )
+        moves.add(
+            game_id=game_id,
+            ply=2,
+            position_fen=second.before_fen,
+            move_uci=second.move_uci,
+            san=second.san,
+            best_move=second.move_uci,
+            eval_before=300,
+            eval_after=150,
+            eval_loss=0,
+            variations=[],
+            explanation="",
+            classification="best",
+            category=None,
+        )
+        game = GameRepository(database).get(game_id)
+        assert game is not None
+        records = moves.for_game(game_id)
+        assert board_from_fen(records[0].position_fen).turn == chess.BLACK
+
+        page = ReviewPage(database, engine_path=None, credentials=CredentialStore())
+        qtbot.addWidget(page)
+        page.load_game_analysis(game, records)
+
+        assert [point.eval_white_cp for point in page.eval_graph.points] == [
+            -250,
+            100,
+            150,
+        ]
+        assert page.evaluation_bar.score_cp == 100
+        assert page.eval_graph.current_ply == 1
         page.close()
 
 
@@ -224,6 +289,38 @@ def test_review_page_lichess_keeps_classification(qtbot, tmp_path: Path) -> None
 
         assert page._classification_enabled is True
         assert page.table.item(0, 4).text() == "Unanalyzed"
+        page.close()
+
+
+def test_review_page_shows_chesscom_manual_import_notice(qtbot, tmp_path: Path) -> None:
+    """Game Review shows a small, non-obstructive Chess.com manual-import notice."""
+    pgn = """[Event "Rated Atomic game"]
+[Site "https://lichess.org/abcd1234"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+[Variant "Atomic"]
+
+1. Nf3 e5 2. Nxe5 *
+"""
+    with Database(tmp_path / "review_notice.db") as database:
+        database.migrate()
+        page = ReviewPage(database, engine_path=None, credentials=CredentialStore())
+        qtbot.addWidget(page)
+
+        # The notice is shown before any game is loaded.
+        assert not page.chesscom_notice_widget.isHidden()
+        text = page.chesscom_review_notice.text()
+        assert "Review a Chess.com game" in text
+        assert "temporarily unavailable" in text.lower()
+
+        # The "Paste PGN" button routes focus to the manual PGN input box.
+        page.chesscom_paste_button.click()
+        assert page.focusWidget() is page.pgn_edit
+
+        # Once a game loads successfully the notice is hidden automatically.
+        page.load_pgn(pgn)
+        assert page.chesscom_notice_widget.isHidden()
         page.close()
 
 

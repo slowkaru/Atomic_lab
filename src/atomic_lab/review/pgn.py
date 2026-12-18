@@ -16,6 +16,10 @@ class PGNError(ValueError):
     pass
 
 
+class PGNFilteredError(PGNError):
+    """A valid PGN that is outside the Atomic import filter."""
+
+
 @dataclass(frozen=True)
 class ParsedGame:
     headers: dict[str, str]
@@ -208,7 +212,7 @@ def parse_pgn(text: str) -> ParsedGame:
     rule_variants = game.headers.get("RuleVariants", "").strip().lower()
     site = game.headers.get("Site", "").strip().lower()
     if variant != "atomic" and "atomic" not in rule_variants and not ("atomic" in site and variant in {"", "ffa"}):
-        raise PGNError("Only Atomic Chess PGNs are supported")
+        raise PGNFilteredError("Only Atomic Chess PGNs are supported")
 
     try:
         initial_fen = game.board().fen()

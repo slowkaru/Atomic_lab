@@ -8,6 +8,7 @@ from atomic_lab.gui.developer_contacts import (
     DISCORD_USERNAME,
     LICHESS_ACCOUNTS,
 )
+from atomic_lab.gui.explore_page import ExplorePage
 from atomic_lab.gui.welcome_dialog import (
     NameSetupDialog,
     WelcomeDialog,
@@ -85,6 +86,8 @@ def test_project_docs_available_verbatim() -> None:
 
 
 def test_sidebar_developer_contacts_and_about_menu(qtbot, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(ExplorePage, "_start_query", lambda _self: None)
+    monkeypatch.setattr(ExplorePage, "_run_backfill_batch", lambda _self: None)
     with Database(tmp_path / "contacts.db") as database:
         database.migrate()
         window = MainWindow(database, engine_path=None)
@@ -128,6 +131,7 @@ def test_sidebar_developer_contacts_and_about_menu(qtbot, tmp_path, monkeypatch)
         monkeypatch.setattr(WelcomeDialog, "exec", fake_about_exec)
         window.about_action.trigger()
         assert captured == {"about_mode": True, "button_text": "Close"}
+        window.close()
 
 
 def test_name_setup_dialog_rejects_blank_and_accepts_names(qtbot) -> None:
@@ -217,31 +221,43 @@ def test_first_run_dialog_personalizes_home_greeting(qtbot, tmp_path, monkeypatc
         window._present_first_run_setup()
 
         assert get_display_name(database) == "Kero"
-        assert window.home_page.welcome_title.text() == "Welcome, Kero!"
+        assert window.home_page.welcome_title.accessibleName() == "Welcome, Kero!"
+        assert "<span style='color:#d94f70;'>Kero</span>" in window.home_page.welcome_title.text()
         assert window.home_page.name_input.isHidden()
         assert window.settings_page.display_name.text() == "Kero"
 
 
 def test_greeting_uses_launch_history_not_tab_navigation(qtbot, tmp_path) -> None:
-    with Database(tmp_path / "greeting.db") as database:
+    db_path = tmp_path / "greeting.db"
+
+    with Database(db_path) as database:
         database.migrate()
         window = MainWindow(database, engine_path=None)
         qtbot.addWidget(window)
 
         window.settings_page.display_name.setText("Kero")
         window.settings_page.save_profile_button.click()
-        assert window.home_page.welcome_title.text() == "Welcome, Kero!"
+        assert window.home_page.welcome_title.accessibleName() == "Welcome, Kero!"
 
         # Navigating between tabs must not change the greeting.
         for row in range(window.navigation.count()):
             window.navigation.setCurrentRow(row)
-            assert window.home_page.welcome_title.text() == "Welcome, Kero!"
-        window.close()
+            assert window.home_page.welcome_title.accessibleName() == "Welcome, Kero!"
 
-        # A brand new launch (same database) is now a returning launch.
-        returning_window = MainWindow(database, engine_path=None)
+        # The window's shutdown is asynchronous: the drain only finalizes once
+        # the database has actually closed. Wait for that barrier before the
+        # returning window is created, so the two windows never share a live
+        # database and cannot race each other's shutdown.
+        window.close()
+        qtbot.waitUntil(lambda: window._shutdown_finalized, timeout=15000)
+        assert window._shutdown_finalized
+
+    # A brand new launch (same database file, reopened) is a returning launch.
+    with Database(db_path) as returning_database:
+        returning_database.migrate()
+        returning_window = MainWindow(returning_database, engine_path=None)
         qtbot.addWidget(returning_window)
-        assert returning_window.home_page.welcome_title.text() == "Welcome back, Kero!"
+        assert returning_window.home_page.welcome_title.accessibleName() == "Welcome back, Kero!"
 
 
 def test_settings_rejects_blank_name_and_updates_home_immediately(qtbot, tmp_path) -> None:
@@ -259,7 +275,7 @@ def test_settings_rejects_blank_name_and_updates_home_immediately(qtbot, tmp_pat
         window.settings_page.display_name.setText("Kero")
         window.settings_page.save_profile_button.click()
         assert repository.get("profile.display_name") == "Kero"
-        assert window.home_page.welcome_title.text() == "Welcome, Kero!"
+        assert window.home_page.welcome_title.accessibleName() == "Welcome, Kero!"
 
         # Changing the name does not disturb unrelated settings.
         repository.set("engine.threads", 3)

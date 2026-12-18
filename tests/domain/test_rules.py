@@ -11,6 +11,7 @@ from atomic_lab.domain.rules import (
     board_from_fen,
     classify_winning_chance_loss,
     mate_kind,
+    mover_score_to_white,
     new_board,
     score_to_mover,
     score_to_white,
@@ -24,6 +25,23 @@ def test_new_board_is_atomic_board() -> None:
 
     assert isinstance(board, chess.variant.AtomicBoard)
     assert board.fen() == chess.variant.AtomicBoard().fen()
+
+
+@pytest.mark.parametrize(
+    ("score", "mover", "expected_white"),
+    (
+        (250, chess.WHITE, 250),
+        (250, chess.BLACK, -250),
+        (-250, chess.WHITE, -250),
+        (-250, chess.BLACK, 250),
+        (997_000, chess.BLACK, -997_000),
+        (-998_000, chess.BLACK, 998_000),
+    ),
+)
+def test_mover_relative_centipawn_and_mate_values_normalize_to_white(
+    score: int, mover: chess.Color, expected_white: int
+) -> None:
+    assert mover_score_to_white(score, mover) == expected_white
 
 
 def test_capture_explodes_adjacent_non_pawns_but_spares_pawns() -> None:

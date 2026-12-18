@@ -5,19 +5,79 @@ import io
 import json
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 import chess
 import chess.pgn
 import chess.variant
 
+from atomic_lab.config import (
+    IMPORT_DISK_SAFETY_MARGIN,
+    IMPORT_GROWTH_FACTOR,
+    MAX_DATABASE_BYTES,
+)
+from atomic_lab.storage.backup import BackupError, check_import_admission
 from atomic_lab.storage.database import Database
-from atomic_lab.storage.repositories import ImportJobRecord, ImportRepository
+from atomic_lab.storage.repositories import (
+    ImportJobRecord,
+    ImportRepository,
+    LichessChunkClaim,
+)
 
 
 class PGNImportError(RuntimeError):
     pass
+
+
+class ImportAdmissionError(PGNImportError):
+    """An import was refused before any game was stored (Phase 8 admission).
+
+    Raised when the import would not fit in the available disk space or would
+    exceed the configured storage limit. Subclasses :class:`PGNImportError` so
+    existing import error handling keeps working; no game is ever stored, so
+    already-committed user data is untouched and no partial transaction remains.
+    """
+
+
+@dataclass(frozen=True)
+class _PreparedPGN:
+    source_text: str
+    source_record_sha256: str
+    outcome: Literal["accepted", "filtered", "invalid"]
+    headers: tuple[tuple[str, str], ...] = ()
+    initial_fen: str | None = None
+    positions: tuple[tuple[str, str], ...] = ()
+
+
+def _require_import_admission(source: Path, database: Database) -> None:
+    """Refuse an import up front when it cannot be admitted (Phase 8).
+
+    Estimates the database growth from the source PGN size (deliberately
+    pessimistic), then checks it against the free disk space and the optional
+    configured storage limit before any game is stored. ``:memory:`` and a
+    missing source have nothing to admit.
+    """
+    if str(database.path) == ":memory:" or not source.is_file():
+        return
+    try:
+        database_bytes = database.path.stat().st_size if database.path.exists() else 0
+    except OSError:
+        database_bytes = 0
+    try:
+        check_import_admission(
+            database.path.parent,
+            source_bytes=source.stat().st_size,
+            database_bytes=database_bytes,
+            growth_factor=IMPORT_GROWTH_FACTOR,
+            max_database_bytes=MAX_DATABASE_BYTES,
+            safety_margin=IMPORT_DISK_SAFETY_MARGIN,
+            operation="PGN import",
+        )
+    except BackupError as exc:
+        raise ImportAdmissionError(str(exc)) from exc
 
 
 def _iter_pgn_blocks(stream) -> list[str]:
@@ -46,6 +106,7 @@ def _store_chesscom_2pc_text(
     *,
     job_id: int,
     source_kind: str,
+    bump_generation: bool = True,
 ) -> tuple[bool, int]:
     # Chess.com 2PC ("Variants") exports use the same unified parser as every
     # other source; the original PGN text is preserved verbatim.
@@ -54,6 +115,7 @@ def _store_chesscom_2pc_text(
         repository,
         job_id=job_id,
         source_kind=source_kind,
+        bump_generation=bump_generation,
     )
 
 
@@ -147,6 +209,10 @@ def store_pgn_text(
     source_kind: str,
     source_game_id: str | None = None,
     extra_headers: dict[str, str] | None = None,
+    bump_generation: bool = True,
+    chunk_claim: LichessChunkClaim | None = None,
+    record_sequence: int | None = None,
+    source_record_sha256: str | None = None,
 ) -> tuple[bool, int]:
     """Import a single PGN from any source through the shared parser.
 
@@ -155,28 +221,81 @@ def store_pgn_text(
     variant is preserved (standard chess is never silently treated as Atomic),
     and the original PGN text plus source metadata are stored. Returns
     ``(stored, positions_added)``.
+
+    Lichess staging can supply the canonical whole-record fingerprint; the
+    database PGN hash remains derived from parsed game semantics.
+
+    ``bump_generation`` is disabled by bulk importers, which invalidate the
+    Explorer caches once per batch rather than once per stored game.
     """
-    from atomic_lab.review.pgn import PGNError, parse_pgn
+    if record_sequence is not None and chunk_claim is None:
+        raise ValueError("record_sequence requires a Lichess chunk claim")
+    if source_record_sha256 is not None and chunk_claim is None:
+        raise ValueError("source_record_sha256 requires a Lichess chunk claim")
+    prepared = prepare_pgn_text(pgn_text, extra_headers=extra_headers)
+    return store_prepared_pgn(
+        prepared,
+        repository,
+        job_id=job_id,
+        source_kind=source_kind,
+        source_game_id=source_game_id,
+        bump_generation=bump_generation,
+        chunk_claim=chunk_claim,
+        record_sequence=record_sequence,
+        source_record_sha256=source_record_sha256,
+    )
 
-    try:
-        parsed = parse_pgn(pgn_text)
-    except PGNError:
-        # Non-Atomic or invalid PGN: skip it, never silently reinterpret.
+
+def store_prepared_pgn(
+    prepared: _PreparedPGN,
+    repository: ImportRepository,
+    *,
+    job_id: int,
+    source_kind: str,
+    source_game_id: str | None = None,
+    bump_generation: bool = True,
+    chunk_claim: LichessChunkClaim | None = None,
+    record_sequence: int | None = None,
+    source_record_sha256: str | None = None,
+) -> tuple[bool, int]:
+    if record_sequence is not None and chunk_claim is None:
+        raise ValueError("record_sequence requires a Lichess chunk claim")
+    if source_record_sha256 is not None:
+        if chunk_claim is None:
+            raise ValueError("source_record_sha256 requires a Lichess chunk claim")
+        if (
+            not isinstance(source_record_sha256, str)
+            or len(source_record_sha256) != 64
+            or any(
+                character not in "0123456789abcdef"
+                for character in source_record_sha256
+            )
+        ):
+            raise ValueError("source_record_sha256 must be a lowercase SHA-256 digest")
+    record_fingerprint = source_record_sha256 or prepared.source_record_sha256
+    if prepared.outcome == "invalid":
+        if chunk_claim is not None:
+            repository.record_invalid_lichess_game(
+                chunk_claim,
+                sequence=record_sequence,
+                source_record_sha256=record_fingerprint,
+            )
         return False, 0
-    if not parsed.session.records:
+    if prepared.outcome == "filtered":
+        if chunk_claim is not None:
+            repository.record_filtered_lichess_game(
+                chunk_claim,
+                sequence=record_sequence,
+                source_record_sha256=record_fingerprint,
+            )
         return False, 0
 
-    headers = dict(parsed.headers)
-    if extra_headers:
-        for key, value in extra_headers.items():
-            if value is None:
-                continue
-            text = str(value).strip()
-            if text and not headers.get(key):
-                headers[key] = text
+    headers = dict(prepared.headers)
+    if prepared.initial_fen is None:
+        raise PGNImportError("Prepared Atomic PGN is missing its initial position")
     pseudo_headers = chess.pgn.Headers(headers)
     result = headers.get("Result", "*")
-    positions = [(rec.before_fen, rec.move_uci) for rec in parsed.session.records]
+    positions = list(prepared.positions)
     game_id, added = repository.add_game_with_positions(
         job_id=job_id,
         source_kind=source_kind,
@@ -186,16 +305,68 @@ def store_pgn_text(
         result=result,
         variant="Atomic",
         played_at=played_at(pseudo_headers),
-        pgn_hash=game_hash(pseudo_headers, parsed.initial_fen, positions),
+        pgn_hash=game_hash(pseudo_headers, prepared.initial_fen, positions),
         positions=[(ply, fen, move) for ply, (fen, move) in enumerate(positions, start=1)],
-        pgn=pgn_text,
+        pgn=prepared.source_text,
+        explorer_history_known="FEN" not in headers,
         white_elo=headers.get("WhiteElo"),
         black_elo=headers.get("BlackElo"),
         time_control=headers.get("TimeControl"),
         site=headers.get("Site"),
         date_played=headers.get("UTCDate") or headers.get("Date"),
+        bump_generation=bump_generation,
+        chunk_claim=chunk_claim,
+        record_sequence=record_sequence if chunk_claim is not None else None,
+        source_record_sha256=record_fingerprint if chunk_claim is not None else None,
     )
     return (game_id is not None), added
+
+
+def prepare_pgn_text(
+    pgn_text: str,
+    *,
+    extra_headers: dict[str, str] | None = None,
+) -> _PreparedPGN:
+    from atomic_lab.review.pgn import PGNError, PGNFilteredError, parse_pgn
+
+    source_record_sha256 = hashlib.sha256(pgn_text.encode("utf-8")).hexdigest()
+    try:
+        parsed = parse_pgn(pgn_text)
+    except PGNFilteredError:
+        return _PreparedPGN(
+            pgn_text, source_record_sha256, "filtered"
+        )
+    except PGNError:
+        return _PreparedPGN(
+            pgn_text, source_record_sha256, "invalid"
+        )
+    if not parsed.session.records:
+        return _PreparedPGN(
+            pgn_text, source_record_sha256, "filtered"
+        )
+
+    headers = dict(parsed.headers)
+    if extra_headers:
+        for key, value in extra_headers.items():
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text and not headers.get(key):
+                headers[key] = text
+    positions = tuple(
+        (record.before_fen, record.move_uci) for record in parsed.session.records
+    )
+    return _PreparedPGN(
+        source_text=pgn_text,
+        source_record_sha256=source_record_sha256,
+        outcome="accepted",
+        headers=tuple(headers.items()),
+        initial_fen=parsed.initial_fen,
+        positions=positions,
+    )
+
+
+_prepare_pgn = prepare_pgn_text
 
 
 def store_atomic_game(
@@ -205,6 +376,9 @@ def store_atomic_game(
     job_id: int,
     source_kind: str,
     source_game_id: str | None = None,
+    bump_generation: bool = True,
+    chunk_claim: LichessChunkClaim | None = None,
+    record_sequence: int | None = None,
 ) -> tuple[bool, int]:
     """Backward-compatible wrapper that stores an in-memory game.
 
@@ -218,6 +392,9 @@ def store_atomic_game(
         source_kind=source_kind,
         source_game_id=source_game_id,
         extra_headers=dict(game.headers),
+        bump_generation=bump_generation,
+        chunk_claim=chunk_claim,
+        record_sequence=record_sequence,
     )
 
 
@@ -241,6 +418,10 @@ def import_pgn_file(
     source = Path(path).expanduser().resolve()
     if not source.is_file():
         raise PGNImportError(f"PGN file not found: {source}")
+
+    # Admit the import before any game is stored: a refused admission leaves
+    # already-committed user data untouched and creates no partial state.
+    _require_import_admission(source, database)
 
     repository = ImportRepository(database)
     if job_id is None:
@@ -306,6 +487,7 @@ def import_pgn_file(
                             repository,
                             job_id=job_id,
                             source_kind="local_pgn",
+                            bump_generation=False,
                         )
                     else:
                         parsed_game = chess.pgn.read_game(io.StringIO(block))
@@ -315,6 +497,7 @@ def import_pgn_file(
                                 repository,
                                 job_id=job_id,
                                 source_kind="local_pgn",
+                                bump_generation=False,
                             )
                             if parsed_game is not None
                             else (False, 0)
@@ -328,6 +511,7 @@ def import_pgn_file(
                     since_checkpoint += 1
                     if since_checkpoint >= batch_size:
                         save("running")
+                        repository.bump_explorer_generation()
                         since_checkpoint = 0
                         if cancel_event is not None and cancel_event.is_set():
                             break
@@ -347,6 +531,7 @@ def import_pgn_file(
                         repository,
                         job_id=job_id,
                         source_kind="local_pgn",
+                        bump_generation=False,
                     )
                     if stored:
                         imported += 1
@@ -357,6 +542,7 @@ def import_pgn_file(
                     since_checkpoint += 1
                     if since_checkpoint >= batch_size:
                         save("running")
+                        repository.bump_explorer_generation()
                         since_checkpoint = 0
                         if cancel_event is not None and cancel_event.is_set():
                             break
@@ -378,3 +564,11 @@ def import_pgn_file(
             error=str(exc),
         )
         raise
+    finally:
+        # Invalidate Explorer results once at the end even when the final partial
+        # batch (or a cancelled/failed import) never reached a batch boundary.
+        # Best-effort: a failure here must never mask the import outcome.
+        try:
+            repository.bump_explorer_generation()
+        except Exception:
+            pass

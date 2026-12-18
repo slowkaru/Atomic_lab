@@ -97,4 +97,24 @@ $encodingsPresent = & .venv\Scripts\python.exe -c $probe
 if ($LASTEXITCODE -ne 0 -or $encodingsPresent -ne 'OK') {
     throw "base_library.zip is present but does not contain the encodings package; the embedded interpreter will fail to start."
 }
+
+# Frozen storage self-test: prove the packaged executable's storage layer (the
+# Windows named mutex, verified backup creation, backup verification, database
+# restoration with connection reopening, disk-space admission and recovery after
+# an interrupted run) still works once frozen by PyInstaller. A green test run in
+# the development environment does not prove this, so the packaged binary is
+# exercised directly and the build fails if any check fails.
+$selfTestReport = Join-Path $root "dist\AtomicLab\self-test-report.json"
+Remove-Item -LiteralPath $selfTestReport -ErrorAction SilentlyContinue
+# A windowed (GUI-subsystem) executable does not block the caller with the call
+# operator, so wait explicitly and read the child's exit code.
+$selfTest = Start-Process -FilePath $output -ArgumentList "--self-test=$selfTestReport" -Wait -PassThru
+if ($selfTest.ExitCode -ne 0) {
+    throw "Packaged storage self-test failed (exit $($selfTest.ExitCode)). See $selfTestReport."
+}
+if (-not (Test-Path -LiteralPath $selfTestReport)) {
+    throw "Packaged storage self-test did not write its report: $selfTestReport"
+}
+Write-Host "Packaged storage self-test passed ($selfTestReport)."
+
 Write-Host "Built $output"
