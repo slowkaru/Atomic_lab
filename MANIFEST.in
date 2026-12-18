@@ -1,6 +1,23 @@
-include README.md
-include requirements.txt
-include AtomicLab.spec
+include README.md LICENSE AUTHORS.md NOTICE THIRD_PARTY_LICENSES.md
+include INSTALLATION.md BUILDING.md RELEASE_NOTES.md SOURCE_RELEASE_MANIFEST.md SOURCE_RELEASE_CHECKSUMS.txt WINDOWS_DISTRIBUTION_COMPLIANCE.md
+include third_party/Fairy-Stockfish-fairy_sf_14-f3e6969d.zip
+include pyproject.toml requirements.txt pytest.ini MANIFEST.in AtomicLab.spec
+include DEVELOPER_NOTE.md FAIR_PLAY.md
 recursive-include assets/engine *.exe *.nnue *.txt *.md
 recursive-include assets/icon *.ico
-recursive-include src/atomic_lab/gui/assets *.svg *.txt *.md *.ico
+recursive-include src/atomic_lab *.py *.svg *.txt *.md *.ico
+recursive-include tests *.py
+recursive-include scripts *.py *.ps1 *.bat
+recursive-include docs/architecture *.md
+
+prune docs/archive
+prune docs/development
+prune build
+prune dist
+prune .venv
+prune release-artifacts
+prune private-audit
+exclude .env
+global-exclude *.local *.local.* local.settings.* *.key *.pem *.p12 *.pfx *.token
+global-exclude __pycache__ *.py[cod] *.db *.db-wal *.db-shm *.sqlite *.sqlite-wal *.sqlite-shm
+global-exclude *.sqlite3 *.sqlite3-wal *.sqlite3-shm *.pgn *.log *.bak *.key *.token

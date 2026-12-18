@@ -46,8 +46,21 @@ local.settings.*
 
 # Local game data and archives
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 *.pgn
 *.zip
+!third_party/Fairy-Stockfish-fairy_sf_14-f3e6969d.zip
 *.bak
+*.prof
+*.profraw
+
+# Local release outputs and private audit work
+/release-artifacts/
+/private-audit/

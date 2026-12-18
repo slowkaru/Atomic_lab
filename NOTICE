@@ -1,0 +1,22 @@
+Atomic Lab v1.0.0 source release candidate
+
+Project credit: "Built with passion by Kero."
+
+The owner identifies Kero as creator and owner, with project creation year
+2026, GitHub identity `slowkaru` as current and `slowkiru` as former, and
+reports that their parents/guardians agree with the publication and licensing
+plan. These facts are owner-reported; this notice is not independent legal
+verification or a signed legal-capacity/guardian record.
+
+The project owner's selected license for project-owned code is
+GPL-3.0-or-later. The complete, unmodified GNU GPL version 3 text is provided
+in LICENSE and the SPDX expression is recorded in pyproject.toml. No additional
+terms under GPL section 7 are added by this notice. Project assets that are
+not code, including artwork, are not automatically relicensed by this
+project-code license.
+
+Third-party packages, engine files, networks, icons, and piece artwork are
+subject to their own terms. They are not relicensed by the project license.
+GitHub Copilot was used as an AI development tool; no authorship or copyright
+ownership is attributed to Copilot. See THIRD_PARTY_LICENSES.md for known
+attributions and Windows distribution review status.

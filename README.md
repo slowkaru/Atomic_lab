@@ -1,8 +1,10 @@
 # Atomic Lab
 
-Atomic Lab is a Windows desktop Atomic Chess analysis and coaching application built with Python, PySide6, python-chess, Fairy-Stockfish, and SQLite.
+Atomic Lab is a Windows desktop Atomic Chess analysis application built with Python, PySide6, python-chess, Fairy-Stockfish, and SQLite. It is local-first: games, analyses, imports, and training records are stored in a local SQLite database. Network access is needed to install package-managed dependencies, import from Lichess, or download missing engine assets; ordinary local use after installation can operate offline.
 
 The application uses `chess.variant.AtomicBoard` as the rules authority. Fairy-Stockfish is started with `UCI_Variant=atomic`, and that setting is reasserted before every search. Engine best moves and principal variations are validated against Atomic legal moves before use.
+
+This repository prepares a **source-only v1.0.0 release candidate**. It does not include the portable Atomic Lab application executable or an installer. The Fairy-Stockfish engine executable and corresponding upstream source archive, and the Atomic NNUE file, are documented in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). The owner-selected project license for project-owned code is GPL-3.0-or-later; third-party assets and dependencies retain their own terms. See [AUTHORS.md](AUTHORS.md), [NOTICE](NOTICE), and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
 ## Features
 
@@ -14,11 +16,9 @@ The application uses `chess.variant.AtomicBoard` as the rules authority. Fairy-S
 - Automatic engine assessment and grounded explanation after every played move for both colors.
 - PGN game review that analyzes every move, saves the result, and shows move-by-move classifications.
 - Large local PGN streaming imports and official Lichess API imports with Atomic-only filtering, FEN deduplication, progress, cancellation, and resumable local checkpoints.
+- Local Atomic position exploration over the imported corpus, with source-linked games and analysis.
 - Manual PGN paste import (one or several games at once) for Chess.com and Lichess. Automated Chess.com archive importing is temporarily unavailable; see "Chess.com games (manual import)" below.
 - On-demand Lichess training that samples imported positions, analyzes only that batch with Fairy-Stockfish, and saves source-linked quizzes with factual explanations.
-- Provider-independent AI coaching for Ollama, OpenAI-compatible APIs, and Gemini.
-- Windows Credential Manager storage for API keys. Keys are never written to SQLite, settings, logs, or PGN files.
-- Factual offline explanations when no AI provider is configured or a provider fails. The UI explicitly labels these as offline summaries.
 - SQLite mistake database, imported-game corpus, recurring weakness queries, statistics, and personalized quizzes.
 - Desktop interface with Analysis, Game Review, Lichess Import, Mistake Database, Training, Statistics, and Settings pages.
 
@@ -27,18 +27,19 @@ The application uses `chess.variant.AtomicBoard` as the rules authority. Fairy-S
 - Windows 10/11 x64 for the packaged application.
 - Python 3.11+ for source development; Python 3.12 is recommended for packaging.
 - The bundled Fairy-Stockfish 14 Windows executable and official Atomic NNUE network for engine analysis.
-- Internet access only for Lichess API imports, optional AI providers, and first-time asset downloads; local analysis and training work offline.
+- Internet access to install dependencies, import from Lichess, or download missing assets; local analysis and training work offline after setup.
 
-## Development setup
+## Installation and development
 
 ```bat
 py -3.12 -m venv .venv
 .venv\Scripts\activate
-python -m pip install --upgrade pip
-python -m pip install -e .[dev]
+python -m pip install -e ".[dev]"
 ```
 
-Run the application:
+See [INSTALLATION.md](INSTALLATION.md) for source-install steps, data compatibility limits, and engine asset requirements. See [BUILDING.md](BUILDING.md) for maintainer checks and the optional Windows packaging workflow.
+
+Run the application from the source checkout:
 
 ```bat
 python -m atomic_lab
@@ -58,6 +59,10 @@ pytest -q
 
 The engine integration tests are marked `engine` and are skipped automatically if the bundled executable is absent.
 
+## Database compatibility
+
+The current supported database schema is **13**. Fresh databases and supported existing schema-13 databases may be used. Atomic Lab does not automatically migrate existing schema-8 through schema-12 databases in place. `MIGRATION_UPGRADE_ENABLED` remains `False`; do not bypass the guard or open a legacy database expecting an upgrade. Follow a separately approved upgrade procedure when one is available.
+
 ## Fairy-Stockfish and Atomic NNUE
 
 The official Fairy-Stockfish 14 binary is stored at:
@@ -72,7 +77,12 @@ Its SHA-256 is pinned to:
 28d5c18fd7352d66800d13e1fdd57ba7d64d95c38d93642fd12cbd89e9d0ed73
 ```
 
-The official Atomic NNUE network is stored at:
+The corresponding Fairy-Stockfish source archive is included at
+`third_party/Fairy-Stockfish-fairy_sf_14-f3e6969d.zip`. It is the official
+upstream commit `f3e6969d11d1bec17eba26e7ae0e629ad4af71dd`; see
+`assets/engine/THIRD-PARTY-NOTICES-ENGINE.md` for source URL and checksum.
+
+The Atomic NNUE network is stored at:
 
 ```text
 assets/engine/atomic-2cf13ff256cc.nnue
@@ -93,7 +103,23 @@ The NNUE index attributes this 2022 Atomic network to belzedar and reports appro
 
 At engine startup, Atomic Lab verifies both pinned checksums, sets `UCI_Variant=atomic` and the absolute `EvalFile` path, enables `Use NNUE`, and requires Fairy-Stockfish's `eval` command to report an actual `NNUE evaluation`. It fails clearly rather than silently falling back to standard chess or classical evaluation. The network is discovered beside the engine, in the source or packaged assets, or through `ATOMIC_LAB_NNUE`.
 
-The build script downloads missing assets from the official sources and validates their checksums before packaging. Fairy-Stockfish's GPLv3+ license remains in `assets/engine/LICENSE-Fairy-Stockfish.txt`; upstream attribution, download sources, and checksums are preserved in `assets/engine/THIRD-PARTY-NOTICES-ENGINE.md`.
+The Fairy-Stockfish v14 source archive contains its upstream GPL license
+(`Copying.txt`) and authorship records. The engine is identified upstream as
+GPLv3-or-later. The existing bundled executable has the same SHA-256 as the
+official v14 release download; available records do not independently prove
+which exact source revision produced that binary.
+
+The NNUE index credits this 2022 Atomic network to belzedar_ and reports
+approximately +719 Elo over classical evaluation. The Fairy-Stockfish
+maintainer confirmed the network is CC0 1.0 in the linked permission record
+documented in `THIRD_PARTY_LICENSES.md`. The performance figure is an upstream
+comparison, not a claim of parity with lichess.org's hosted analysis. Build
+scripts verify checksums for downloaded engine assets.
+
+The owner reports that the Atomic Lab icon was AI-generated using ChatGPT for
+the project; no separate generation record was located in this worktree. This
+is owner-provided provenance, not independent legal clearance. See
+`THIRD_PARTY_LICENSES.md` for the inventory and source references.
 
 ## Themes and board appearance
 
@@ -124,33 +150,6 @@ Chess.com games themselves remain fully supported:
 
 Standard Chess and unsupported-variant PGNs are rejected with an explanation; they are never silently treated as Atomic.
 
-## AI coach configuration
-
-Open **Settings** in the application.
-
-### Ollama
-
-- Provider: `ollama`
-- Model: the name of an installed Ollama model
-- Endpoint: leave blank for `http://localhost:11434/api/chat`
-- API key: not required
-
-### OpenAI-compatible APIs
-
-- Provider: `openai`
-- Model: the model name expected by the endpoint
-- Endpoint: leave blank for `https://api.openai.com/v1/chat/completions`, or provide another compatible Chat Completions endpoint
-- API key: stored in Windows Credential Manager
-
-### Gemini
-
-- Provider: `gemini`
-- Model: a Gemini model name
-- Endpoint: leave blank for the official `generateContent` endpoint
-- API key: stored in Windows Credential Manager
-
-Prompts contain only engine-produced evidence and explicit instructions not to invent moves, variations, evaluations, or tactical claims. Provider adapter tests use fake transports; live provider quality and availability depend on the configured service, model, network, and credentials.
-
 ## Data storage
 
 The packaged application stores its database at:
@@ -159,7 +158,17 @@ The packaged application stores its database at:
 %LOCALAPPDATA%\AtomicLab\atomic-lab.db
 ```
 
-The database contains games, move analyses, import jobs, imported games and positions, quizzes, quiz attempts, settings, and an explanation cache. API keys are stored separately in Windows Credential Manager under the `AtomicLab` service.
+The database contains games, move analyses, import jobs, imported games and positions, quizzes, quiz attempts, settings, and an explanation cache.
+
+Game data and settings stay local unless a user explicitly starts an online Lichess import. Do not put personal databases, PGNs, credentials, logs, or machine-specific settings into a source archive or issue.
+
+## Limitations
+
+- Automatic Chess.com archive importing is unavailable; manual PGN paste remains supported.
+- Lichess imports require network access and remain subject to the upstream service's availability and rate limits.
+- No automatic in-place migration from database schemas 8–12 is supported; schema-13 compatibility and the disabled upgrade guard are described above.
+- Local engine evaluation is not claimed to match lichess.org's hosted analysis.
+- This source candidate is not a portable Windows application package and contains no installer.
 
 ## Windows build
 
@@ -191,6 +200,10 @@ dist\AtomicLab\AtomicLab.exe
 
 Keep the entire `dist\AtomicLab` directory together. It contains the Qt runtime, Python runtime, Fairy-Stockfish executable, Atomic NNUE network, piece assets, and license notices.
 
+The source candidate does not clear a future Windows binary distribution.
+Review [WINDOWS_DISTRIBUTION_COMPLIANCE.md](WINDOWS_DISTRIBUTION_COMPLIANCE.md)
+before distributing any packaged application.
+
 ## Architecture
 
 - `atomic_lab.domain`: Atomic rules helpers, game sessions, engine evidence, and move assessment.
@@ -210,4 +223,3 @@ Keep the entire `dist\AtomicLab` directory together. It contains the Qt runtime,
 - GUI tests cover click and drag movement, promotion, themes, evaluation-bar normalization, all seven pages, settings persistence, import progress, training interaction, and a real-engine move-to-explanation-to-database flow.
 - Importer tests cover large streaming collections, Atomic-only filtering, malformed-game skipping, FEN and game deduplication, cancellation, local resume, changed-source rejection, Lichess request parameters, 429/5xx retries, and mid-stream failures.
 - A real-NNUE integration test verifies that sampled corpus positions produce legal, source-linked quizzes with factual explanations.
-- Live AI calls are not made without user-configured credentials. Offline behavior is always available and clearly labeled.
