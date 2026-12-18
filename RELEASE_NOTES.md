@@ -36,11 +36,9 @@ required safeguard.
 ## Licensing and provenance
 
 The project owner selected GPL-3.0-or-later for project-owned code. The owner
-identifies Kero as creator/owner and reports that parents/guardians agree with
-the publication and licensing plan. These are owner-reported statements, not
-independent legal clearance or signed records. Preserve the project credit:
-"Built with passion by Kero." GitHub Copilot was an AI development tool, not a
-human author or copyright holder.
+identifies Kero as creator/owner. Preserve the project credit: 'Built with
+passion by Kero.' GitHub Copilot was an AI development tool, not a human author
+or copyright holder.
 
 The owner reports the icon was AI-generated using ChatGPT for Atomic Lab. No
 separate generation record was located in the authorized worktree materials;
@@ -50,8 +48,9 @@ package-managed dependencies retain their own licenses. See
 
 ## Candidate status
 
-Prepared for owner review only; not published. The bundled Fairy-Stockfish
-binary matches the official `fairy_sf_14` release asset by SHA-256, while no
+PR #3 was merged into the main branch on December 18, 2026. The GitHub v1.0.0
+release has not yet been published. The bundled Fairy-Stockfish binary matches
+the official `fairy_sf_14` release asset by SHA-256, while no
 build attestation confirms the exact source revision used to produce it.
 Future Windows application binary distribution remains uncleared; see
 `WINDOWS_DISTRIBUTION_COMPLIANCE.md`.
