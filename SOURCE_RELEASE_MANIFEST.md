@@ -6,14 +6,14 @@ Project: Atomic Lab; owner/creator, as reported by the owner: Kero; creation yea
 
 Owner-selected project-code license: `GPL-3.0-or-later`
 
-Prepared from branch `slowkaru-atomic-lab-source-release`, baseline/HEAD
-`305d52a0878694a1b110cebc1c6cc4898debf2c6`; release preparation is
-uncommitted and included in the local archive. No commit is created.
+Prepared from branch `slowkaru-atomic-lab-source-release`, based on
+`305d52a0878694a1b110cebc1c6cc4898debf2c6`. This manifest describes the
+public source distribution, not internal development records.
 
-The archive is built from the intended tracked release files and named
-additional materials, not by sweeping arbitrary local paths. The current final
-candidate contains 215 files; `SOURCE_RELEASE_CHECKSUMS.txt` lists every
-payload entry other than itself.
+The source archive contains 215 public release files.
+`SOURCE_RELEASE_CHECKSUMS.txt` lists every payload entry other than itself.
+Archive assembly selects intended public release files and named materials;
+it does not sweep ignored or local files.
 
 ## Release contents and classifications
 
@@ -34,19 +34,10 @@ payload entry other than itself.
 
 ## Tracked-file audit and exclusions
 
-The baseline had 207 tracked files. The archive includes the 203 selected
-baseline tracked files, eight release license/documentation files, the
-Fairy-Stockfish exact-commit source archive, CC0 legal text, and checksum
-manifest. It excludes these four retained development-only tracked files:
-
-- `docs/archive/phase-reports/2026-12-04-dashboard-visual-refinement-design.md`
-- `docs/archive/phase-reports/2026-12-04-dashboard-visual-refinement.md`
-- `docs/development/SESSION_HANDOFF_2026-12-07.md`
-- `docs/development/performance-scalability-report.md`
-
-They are internal planning, handoff, or performance-report material, not
-public release documentation. `DRAFT_GITHUB_RELEASE.md` is also excluded as
-an internal proposed description.
+Internal development plans, handoffs, benchmark reports, and release-drafting
+material are not part of the public source tree or archive. They are retained
+separately where needed; this public manifest does not enumerate their
+internal paths or titles.
 
 The archive excludes `.git`, `dist/`, `build/`, `.venv/`, local databases and
 SQLite sidecars, personal PGNs, private logs, temporary benchmarks, caches,
@@ -65,10 +56,8 @@ entry for prohibited content and actual high-confidence secret markers.
 not credentials. No personal database was opened.
 
 `SOURCE_RELEASE_CHECKSUMS.txt` records SHA-256 for each archive payload entry
-except itself. The adjacent `.zip.sha256` sidecar records the outer archive
-hash. The old `AtomicLab-1.0.0-source.zip` candidate is preserved unchanged;
-the final candidate uses the distinct name
-`AtomicLab-1.0.0-source-final-candidate.zip`.
+except itself. The archive's adjacent `.sha256` sidecar records the outer
+archive hash.
 
 ## Owner-reported provenance and license scope
 
