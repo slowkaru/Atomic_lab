@@ -82,7 +82,7 @@ package source, wheel, `.pyd`, or native `.dll` is included in this archive.
 
 ## Windows binary distribution status
 
-This source candidate is separate from a Windows application bundle. It
+This source release bundle is separate from a Windows application bundle. It
 includes no PySide6/Qt native libraries or plugins, PDFium binary, Microsoft
 runtime DLL, portable Atomic Lab executable, or installer. The available
 PySide6 metadata offers LGPL/GPL license choices; no module-specific Windows
@@ -94,9 +94,8 @@ based only on existing evidence.
 ## Owner-reported project and asset provenance
 
 - The owner identifies Kero as creator/owner, creation year 2026, current
-  GitHub identity `slowkaru` and former identity `slowkiru`; the owner reports
-  parents/guardians agree with the publication/licensing plan. This report is
-  not independent legal clearance or a signed record.
+  GitHub identity `slowkaru` and former identity `slowkiru`. This report is
+  not independent legal clearance.
 - The project owner selected `GPL-3.0-or-later` for project-owned code.
   `LICENSE` is the complete GNU GPL version 3 text; `pyproject.toml` uses the
   SPDX expression. This notice adds no GPL section 7 terms.

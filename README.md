@@ -2,9 +2,13 @@
 
 Atomic Lab is a Windows desktop Atomic Chess analysis application built with Python, PySide6, python-chess, Fairy-Stockfish, and SQLite. It is local-first: games, analyses, imports, and training records are stored in a local SQLite database. Network access is needed to install package-managed dependencies, import from Lichess, or download missing engine assets; ordinary local use after installation can operate offline.
 
+**Copyright (C) 2026 Kero.** This applies only to project-owned Atomic Lab material; it does not claim ownership of third-party code, artwork, or assets, which remain under their respective terms.
+
+**Modified Atomic Lab release candidate.** Modified by Kero; prepared December 18, 2026; version: **v1.0.0 source release candidate**.
+
 The application uses `chess.variant.AtomicBoard` as the rules authority. Fairy-Stockfish is started with `UCI_Variant=atomic`, and that setting is reasserted before every search. Engine best moves and principal variations are validated against Atomic legal moves before use.
 
-This repository prepares a **source-only v1.0.0 release candidate**. It does not include the portable Atomic Lab application executable or an installer. The Fairy-Stockfish engine executable and corresponding upstream source archive, and the Atomic NNUE file, are documented in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). The owner-selected project license for project-owned code is GPL-3.0-or-later; third-party assets and dependencies retain their own terms. See [AUTHORS.md](AUTHORS.md), [NOTICE](NOTICE), and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+This repository prepares a **source release bundle** for the v1.0.0 release candidate. It includes a Fairy-Stockfish Windows engine executable and Atomic NNUE binary, but no Atomic Lab application executable or installer. The Fairy-Stockfish executable is a third-party engine runtime, not the Atomic Lab application; its corresponding upstream source archive and the NNUE asset are documented in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). The owner-selected project license for project-owned code is GPL-3.0-or-later; third-party assets and dependencies retain their own terms. See [AUTHORS.md](AUTHORS.md), [NOTICE](NOTICE), and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
 ## Features
 
@@ -168,7 +172,7 @@ Game data and settings stay local unless a user explicitly starts an online Lich
 - Lichess imports require network access and remain subject to the upstream service's availability and rate limits.
 - No automatic in-place migration from database schemas 8–12 is supported; schema-13 compatibility and the disabled upgrade guard are described above.
 - Local engine evaluation is not claimed to match lichess.org's hosted analysis.
-- This source candidate is not a portable Windows application package and contains no installer.
+- This source release bundle is not a portable Windows application package and contains no Atomic Lab application executable or installer.
 
 ## Windows build
 
@@ -200,7 +204,7 @@ dist\AtomicLab\AtomicLab.exe
 
 Keep the entire `dist\AtomicLab` directory together. It contains the Qt runtime, Python runtime, Fairy-Stockfish executable, Atomic NNUE network, piece assets, and license notices.
 
-The source candidate does not clear a future Windows binary distribution.
+This source release bundle does not clear a future Windows binary distribution.
 Review [WINDOWS_DISTRIBUTION_COMPLIANCE.md](WINDOWS_DISTRIBUTION_COMPLIANCE.md)
 before distributing any packaged application.
 

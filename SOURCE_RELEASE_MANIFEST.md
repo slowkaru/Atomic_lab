@@ -62,10 +62,9 @@ archive hash.
 ## Owner-reported provenance and license scope
 
 The owner identifies Kero as creator/owner, creation year 2026, current
-GitHub identity `slowkaru`, and former identity `slowkiru`; the owner reports
-that parents/guardians agree with the publication/licensing plan. These are
-owner-reported statements, not independent legal clearance or signed legal
-records. The project-code license is `GPL-3.0-or-later`; third-party
+GitHub identity `slowkaru`, and former identity `slowkiru`. These are
+owner-reported statements, not independent legal clearance. The project-code
+license is `GPL-3.0-or-later`; third-party
 dependencies and assets retain their own licenses. The complete GPLv3 text
 is provided in `LICENSE`; no additional GPL section 7 terms are added.
 
@@ -83,7 +82,7 @@ tool, not a human author or copyright holder.
   was compiled from the exact included source revision. Do not claim that
   relationship as verified.
 - Future Windows binary distribution is not cleared; see
-  `WINDOWS_DISTRIBUTION_COMPLIANCE.md`. This is separate from the source-only
+  `WINDOWS_DISTRIBUTION_COMPLIANCE.md`. This is separate from the source release
   candidate and does not claim completion of Qt, PDFium, or Microsoft runtime
   investigations.
 

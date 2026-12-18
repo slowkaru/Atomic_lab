@@ -1,6 +1,6 @@
 # Future Windows distribution compliance checklist
 
-This source-only candidate is not a Windows binary distribution and does not
+This source release bundle is not a Windows binary distribution and does not
 include a portable Atomic Lab application or installer. The following items
 remain for any future Windows bundle. This is a checklist of open work, not a
 new investigation or a compliance determination.

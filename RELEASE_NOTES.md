@@ -1,7 +1,7 @@
 # Atomic Lab v1.0.0 - Source release candidate
 
 Atomic Lab is a Windows desktop application for Atomic Chess analysis. This
-source-only candidate includes the Python application, tests, documentation,
+source release bundle includes the Python application, tests, documentation,
 maintainer build configuration, Cburnett piece artwork and notices, the
 Fairy-Stockfish engine runtime and exact upstream source archive, and the
 Atomic NNUE asset with its CC0 confirmation record. The portable Atomic Lab
