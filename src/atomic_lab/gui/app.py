@@ -373,7 +373,7 @@ class MainWindow(QMainWindow):
         self.training_page.open_in_review.connect(self._on_open_training_position_in_review)
         self.statusBar().showMessage("●  Ready")
         self.home_page.refresh_failed.connect(self.statusBar().showMessage)
-        self.statusBar().addPermanentWidget(QLabel("Atomic Lab v0.1.0"))
+        self.statusBar().addPermanentWidget(QLabel("Atomic Lab v1.0.0"))
         self.statusBar().addPermanentWidget(QLabel("Atomic Chess  ·  Offline Mode"))
 
         if engine_path is None:
