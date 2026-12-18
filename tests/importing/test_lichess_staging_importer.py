@@ -12,6 +12,7 @@ import pytest
 
 import atomic_lab.importing.lichess_staging as staging
 import atomic_lab.importing.lichess_staging_importer as importer
+import atomic_lab.storage.repositories as repository_module
 from atomic_lab.importing.lichess import LichessGameRecord, LichessPartialStreamError
 from atomic_lab.storage.database import Database
 from atomic_lab.storage.repositories import ImportRepository, LichessChunkClaim
@@ -927,4 +928,93 @@ def test_finalization_requires_matching_closed_input_count_and_thread_owner(
         result.claims[0].transition("paused")
     finally:
         monkeypatch.setattr(importer, "_finalize_closed_chunks", real_finalize)
+        database.close()
+
+
+def test_multiple_chunk_claims_renew_and_reacquire_across_deterministic_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database, repository = _repository()
+    clock = {"now": 1_700_000_000.0}
+
+    monkeypatch.setattr(repository_module.time, "time", lambda: clock["now"])
+    try:
+        def records():
+            for index in range(6):
+                if index:
+                    clock["now"] += 301.0
+                yield _game(f"game-{index}", index + 1)
+
+        result = importer.stage_lichess_run(
+            repository,
+            _FakeClient(records),
+            tmp_path,
+            "Alice",
+            max_games=6,
+            chunk_target_size=1,
+            checkpoint_batch_size=1,
+        )
+
+        assert result.termination_reason == "user_maximum_reached"
+        assert len(result.chunks) == 6
+        assert all(chunk.input_closed for chunk in result.chunks)
+        assert all(chunk.status == "staged" for chunk in result.chunks)
+        assert all(
+            chunk.lease_owner is not None
+            and chunk.lease_expires_at is not None
+            and chunk.lease_expires_at > clock["now"] - 301
+            for chunk in result.chunks
+        )
+        assert all(claim.renew(lease_seconds=300).lease_owner is not None
+                   for claim in result.claims)
+        _release_claims(result)
+    finally:
+        database.close()
+
+
+def test_finalize_reacquires_expired_closed_chunk_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database, repository = _repository()
+    clock = {"now": 1_700_000_000.0}
+    monkeypatch.setattr(repository_module.time, "time", lambda: clock["now"])
+    real_finalize = importer._finalize_closed_chunks
+    try:
+        monkeypatch.setattr(importer, "_finalize_closed_chunks", lambda *args: None)
+        result = importer.stage_lichess_run(
+            repository,
+            _FakeClient(lambda: iter([
+                _game("one", 1),
+                _game("two", 2),
+                _game("three", 3),
+            ])),
+            tmp_path,
+            "Alice",
+            max_games=3,
+            chunk_target_size=1,
+            checkpoint_batch_size=1,
+        )
+        assert len(result.claims) == 3
+        claims = {
+            chunk.sequence: claim
+            for chunk, claim in zip(result.chunks, result.claims)
+        }
+        active_claims = list(result.claims)
+        clock["now"] += 301.0
+
+        monkeypatch.setattr(importer, "_finalize_closed_chunks", real_finalize)
+        importer._finalize_closed_chunks(
+            repository,
+            tmp_path,
+            result.run.run_id,
+            claims,
+            active_claims,
+        )
+
+        chunks = repository.list_lichess_chunks(result.run.run_id)
+        assert all(chunk.status in {"staged", "importing"} for chunk in chunks)
+        assert all(chunk.finalization is not None for chunk in chunks)
+        assert all(chunk.finalization["state"] == "verified" for chunk in chunks)
+        _release_claims(replace(result, claims=tuple(active_claims)))
+    finally:
         database.close()

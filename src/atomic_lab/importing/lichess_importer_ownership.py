@@ -243,13 +243,17 @@ def stage_and_import_lichess_run(
                 importer_lock_timeout=importer_lock_timeout,
                 **stage_options,
             )
+            for claim in reversed(staging_result.claims):
+                if not claim._released:
+                    # Hand off persisted staged state to fresh worker claims.
+                    claim._assert_thread()
+                    claim._release_lock()
             importing_result = import_lichess_run(
                 repository,
                 staging_root,
                 staging_result.run.run_id,
                 cancel_event=cancel_event,
                 lease_seconds=lease_seconds,
-                active_claims=staging_result.claims,
                 importer_lock_timeout=importer_lock_timeout,
             )
             return LichessStageAndImportResult(

@@ -2562,7 +2562,27 @@ class ImportRepository:
                 if total_games is not None and total_games != run.total_games:
                     raise ValueError("Completed Lichess import runs are immutable")
                 return run
-            if run.total_games is None:
+            capped_run = run.stream_termination == "user_maximum_reached"
+            if capped_run:
+                if run.stream_complete or run.total_games is not None:
+                    raise ValueError(
+                        "A user-capped Lichess run must retain an unknown source total"
+                    )
+                if (
+                    run.observed_source_records is None
+                    or run.export_identity is None
+                    or run.export_identity["user_maximum"]
+                    != run.observed_source_records
+                ):
+                    raise ValueError(
+                        "A user-capped Lichess run must match its frozen maximum"
+                    )
+                if total_games is not None:
+                    raise ValueError(
+                        "A user-capped Lichess run cannot be assigned a source total"
+                    )
+                final_total = None
+            elif run.total_games is None:
                 if total_games is None:
                     raise ValueError(
                         "Finishing an unknown-total run requires its final received-game count"
@@ -2603,7 +2623,52 @@ class ImportRepository:
                 raise LichessImportCheckpointError(
                     "Lichess run has missing or out-of-order chunks"
                 )
-            if run.total_games is not None:
+            if capped_run:
+                if any(
+                    chunk.lease_owner is not None
+                    or chunk.lease_expires_at is not None
+                    or not chunk.input_closed
+                    or chunk.input_games is None
+                    or chunk.input_games <= 0
+                    or chunk.finalization is None
+                    or chunk.finalization.get("state") != "verified"
+                    or chunk.finalization.get("verified_record_count")
+                    != chunk.input_games
+                    or chunk.cursor != chunk.input_games
+                    or chunk.job.processed_games != chunk.input_games
+                    or chunk.progress["ndjson_received"] != chunk.input_games
+                    or chunk.progress["staged"] != chunk.input_games
+                    or chunk.job.processed_games
+                    != chunk.job.imported_games + chunk.job.skipped_games
+                    or chunk.progress["parsed"]
+                    != chunk.progress["accepted_atomic"]
+                    + chunk.progress["valid_filtered"]
+                    or chunk.progress["accepted_atomic"]
+                    != chunk.progress["db_committed"]
+                    + chunk.progress["duplicate_skipped"]
+                    or chunk.job.imported_games != chunk.progress["db_committed"]
+                    or chunk.job.skipped_games
+                    != chunk.progress["duplicate_skipped"]
+                    + chunk.progress["valid_filtered"]
+                    + chunk.progress["invalid_rejected"]
+                    or chunk.job.processed_games
+                    != chunk.progress["parsed"]
+                    + chunk.progress["invalid_rejected"]
+                    for chunk in records
+                ):
+                    raise ValueError(
+                        "Every user-capped Lichess chunk must be finalized, "
+                        "unclaimed, and fully accounted"
+                    )
+                accounted_total = sum(
+                    chunk.job.processed_games for chunk in records
+                )
+                if accounted_total != run.observed_source_records:
+                    raise ValueError(
+                        "Completed user-capped Lichess chunks do not match "
+                        "the observed source-record count"
+                    )
+            elif run.total_games is not None:
                 required = (
                     run.total_games + run.chunk_target_size - 1
                 ) // run.chunk_target_size
@@ -2625,28 +2690,37 @@ class ImportRepository:
                 accounted_total = sum(
                     chunk.input_games or 0 for chunk in records
                 )
-            if accounted_total != final_total:
+            if not capped_run and accounted_total != final_total:
                 raise ValueError(
                     f"Cannot complete Lichess run: {accounted_total} of "
                     f"{final_total} games are accounted"
                 )
             checkpoint = self._checkpoint(job, "lichess_run")
-            checkpoint["total_games"] = final_total
-            cursor = connection.execute(
-                """
-                UPDATE import_jobs SET status = 'completed', total_games = ?,
-                    checkpoint = ?,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = ? AND status = ? AND checkpoint = ?
-                """,
-                (
-                    final_total,
-                    self._serialize_checkpoint(checkpoint),
-                    job.id,
-                    job.status,
-                    job.checkpoint,
-                ),
-            )
+            if capped_run:
+                cursor = connection.execute(
+                    """
+                    UPDATE import_jobs SET status = 'completed',
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND status = ? AND checkpoint = ?
+                    """,
+                    (job.id, job.status, job.checkpoint),
+                )
+            else:
+                checkpoint["total_games"] = final_total
+                cursor = connection.execute(
+                    """
+                    UPDATE import_jobs SET status = 'completed', total_games = ?,
+                        checkpoint = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND status = ? AND checkpoint = ?
+                    """,
+                    (
+                        final_total,
+                        self._serialize_checkpoint(checkpoint),
+                        job.id,
+                        job.status,
+                        job.checkpoint,
+                    ),
+                )
             if cursor.rowcount != 1:
                 raise RuntimeError("Lichess import run changed during completion")
             completed = self._job_from_row(

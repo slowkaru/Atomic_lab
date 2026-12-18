@@ -13,6 +13,7 @@ import pytest
 
 import atomic_lab.importing.lichess_import_worker as worker
 import atomic_lab.importing.lichess_importer_ownership as ownership
+import atomic_lab.storage.repositories as repository_module
 from atomic_lab.importing.lichess import LichessGameRecord
 from atomic_lab.importing.lichess_importer_ownership import (
     LichessImporterExecution,
@@ -286,20 +287,51 @@ def test_execution_preserves_abandoned_mutex_signal(
         database.close()
 
 
-def test_stage_and_import_retain_claims_and_complete_under_one_owner(
-    tmp_path: Path,
+def test_stage_and_import_hands_off_expired_claims_to_sequential_worker_claims(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     database = Database(":memory:")
     database.migrate()
     repository = ImportRepository(database)
+    clock = {"now": 1_700_000_000.0}
+    monkeypatch.setattr(repository_module.time, "time", lambda: clock["now"])
     original_claim = repository.claim_lichess_chunk
-    claimed_jobs: list[int] = []
+    staging_claims = []
+    worker_claims = []
+    importing = False
 
     def track_claim(job_id: int, **kwargs):
-        claimed_jobs.append(job_id)
-        return original_claim(job_id, **kwargs)
+        nonlocal importing
+        if importing and worker_claims:
+            assert worker_claims[-1]._released
+        claim = original_claim(job_id, **kwargs)
+        assert claim is not None
+        (worker_claims if importing else staging_claims).append(claim)
+        return claim
+
+    original_import = worker.import_lichess_run
+
+    def import_after_staging_claims_expire(*args, **kwargs):
+        nonlocal importing
+        assert "active_claims" not in kwargs
+        assert len(staging_claims) == 2
+        assert all(claim._released for claim in staging_claims)
+        staged_leases = [
+            repository.get_lichess_chunk(claim.job_id).lease_expires_at
+            for claim in staging_claims
+        ]
+        clock["now"] += 301
+        assert all(
+            expiry is not None and expiry < clock["now"]
+            for expiry in staged_leases
+        )
+        importing = True
+        return original_import(*args, **kwargs)
 
     repository.claim_lichess_chunk = track_claim
+    monkeypatch.setattr(
+        worker, "import_lichess_run", import_after_staging_claims_expire
+    )
     try:
         result = stage_and_import_lichess_run(
             repository,
@@ -317,7 +349,18 @@ def test_stage_and_import_retain_claims_and_complete_under_one_owner(
             "completed",
             "completed",
         ]
-        assert claimed_jobs == [chunk.job.id for chunk in result.staging.chunks]
+        assert [claim.job_id for claim in staging_claims] == [
+            chunk.job.id for chunk in result.staging.chunks
+        ]
+        assert [claim.job_id for claim in worker_claims] == [
+            chunk.job.id for chunk in result.staging.chunks
+        ]
+        assert all(
+            old_claim is not new_claim
+            and old_claim.owner_token != new_claim.owner_token
+            for old_claim, new_claim in zip(staging_claims, worker_claims)
+        )
+        assert all(claim._released for claim in worker_claims)
         assert all(claim._released for claim in result.staging.claims)
     finally:
         database.close()
@@ -348,7 +391,7 @@ def test_stage_and_import_zero_record_run_completes_without_chunks(
         database.close()
 
 
-def test_stage_and_import_user_cap_keeps_exact_multiple_incomplete(
+def test_stage_and_import_user_cap_completes_exact_multiple_without_total(
     tmp_path: Path,
 ) -> None:
     database = Database(":memory:")
@@ -377,12 +420,14 @@ def test_stage_and_import_user_cap_keeps_exact_multiple_incomplete(
             "completed",
             "completed",
         ]
-        assert result.importing.completed_run is False
+        assert result.importing.completed_run is True
+        assert result.importing.run.job.status == "completed"
         persisted = repository.get_lichess_run(run_id)
         assert persisted is not None
         assert persisted.stream_termination == "user_maximum_reached"
         assert persisted.stream_complete is False
         assert persisted.total_games is None
+        assert persisted.job.total_games == 0
     finally:
         database.close()
 
@@ -604,12 +649,13 @@ def test_import_interruption_releases_claim_as_interrupted(
 
     monkeypatch.setattr(worker, "iter_staging_records", interrupted)
     try:
+        for claim in staged.claims:
+            claim._release_lock()
         with pytest.raises(KeyboardInterrupt):
             worker.import_lichess_run(
                 repository,
                 tmp_path,
                 staged.run.run_id,
-                active_claims=staged.claims,
             )
         chunk = repository.list_lichess_chunks(staged.run.run_id)[0]
         assert chunk.status == "interrupted"

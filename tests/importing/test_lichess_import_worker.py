@@ -16,6 +16,7 @@ import pytest
 
 import atomic_lab.importing.lichess_import_worker as worker
 import atomic_lab.importing.lichess_staging as staging
+import atomic_lab.storage.repositories as repository_module
 from atomic_lab.importing.lichess import LichessGameRecord
 from atomic_lab.importing.lichess_staging import LichessStagingRecord
 from atomic_lab.importing.lichess_staging_importer import stage_lichess_run
@@ -208,6 +209,7 @@ def test_failed_record_transaction_rolls_back_game_positions_and_cursor(
     database.migrate()
     repository = ImportRepository(database)
     record = _record("one", 1, _pgn("Alice"))
+    blocker = None
     try:
         run_id = _stage(
             database,
@@ -340,7 +342,7 @@ def test_cancellation_between_records_preserves_cursor_and_staged_payload(
         database.close()
 
 
-def test_user_cap_does_not_complete_run_and_zero_exhaustion_can_complete(
+def test_fully_imported_user_cap_completes_without_claiming_exhaustion(
     tmp_path: Path,
 ) -> None:
     database = Database(":memory:")
@@ -362,14 +364,78 @@ def test_user_cap_does_not_complete_run_and_zero_exhaustion_can_complete(
         assert before is not None
         assert before.stream_termination == "user_maximum_reached"
         assert before.stream_complete is False
+        assert before.total_games is None
+        with pytest.raises(ValueError, match="Every Lichess chunk must be completed"):
+            repository.finish_lichess_run(capped_run)
         capped_result = worker.import_lichess_run(
             repository,
             tmp_path / "capped",
             capped_run,
         )
         assert capped_result.chunks[0].status == "completed"
-        assert capped_result.completed_run is False
-        assert capped_result.run.job.status != "completed"
+        assert capped_result.completed_run is True
+        assert capped_result.run.job.status == "completed"
+        assert capped_result.run.stream_termination == "user_maximum_reached"
+        assert capped_result.run.stream_complete is False
+        assert capped_result.run.total_games is None
+        assert capped_result.run.job.total_games == 0
+
+        before_replay = (
+            tuple(
+                database.connection.execute(
+                    f"SELECT COUNT(*) FROM {table}"
+                ).fetchone()[0]
+                for table in (
+                    "games",
+                    "imported_games",
+                    "imported_positions",
+                )
+            ),
+            tuple(
+                (
+                    chunk.status,
+                    chunk.cursor,
+                    chunk.job.processed_games,
+                    chunk.job.imported_games,
+                    chunk.job.skipped_games,
+                    chunk.job.positions_added,
+                    dict(chunk.progress),
+                )
+                for chunk in capped_result.chunks
+            ),
+        )
+        replay = worker.import_lichess_run(
+            repository,
+            tmp_path / "capped",
+            capped_run,
+        )
+        after_replay = (
+            tuple(
+                database.connection.execute(
+                    f"SELECT COUNT(*) FROM {table}"
+                ).fetchone()[0]
+                for table in (
+                    "games",
+                    "imported_games",
+                    "imported_positions",
+                )
+            ),
+            tuple(
+                (
+                    chunk.status,
+                    chunk.cursor,
+                    chunk.job.processed_games,
+                    chunk.job.imported_games,
+                    chunk.job.skipped_games,
+                    chunk.job.positions_added,
+                    dict(chunk.progress),
+                )
+                for chunk in replay.chunks
+            ),
+        )
+        assert replay.completed_run is True
+        assert replay.records_processed == 0
+        assert after_replay == before_replay
 
         empty_run = _stage(
             database,
@@ -390,6 +456,49 @@ def test_user_cap_does_not_complete_run_and_zero_exhaustion_can_complete(
         database.close()
 
 
+def test_user_capped_run_rejects_completion_with_missing_outcomes(
+    tmp_path: Path,
+) -> None:
+    database = Database(":memory:")
+    database.migrate()
+    repository = ImportRepository(database)
+    run_id = _stage(
+        database,
+        repository,
+        tmp_path,
+        [_record("one", 1, _pgn("Alice"))],
+        chunk_size=1,
+        max_games=1,
+    )
+    try:
+        chunk = repository.list_lichess_chunks(run_id)[0]
+        checkpoint = json.loads(chunk.job.checkpoint)
+        checkpoint["lease"] = None
+        with database.transaction() as connection:
+            connection.execute(
+                """
+                UPDATE import_jobs SET status = 'completed', checkpoint = ?
+                WHERE id = ?
+                """,
+                (
+                    repository._serialize_checkpoint(checkpoint),
+                    chunk.job.id,
+                ),
+            )
+
+        with pytest.raises(ValueError, match="fully accounted"):
+            repository.finish_lichess_run(run_id)
+
+        run = repository.get_lichess_run(run_id)
+        assert run is not None
+        assert run.job.status != "completed"
+        assert run.total_games is None
+        assert run.stream_termination == "user_maximum_reached"
+        assert run.stream_complete is False
+    finally:
+        database.close()
+
+
 def test_claim_operations_remain_thread_affine() -> None:
     database = Database(":memory:")
     database.migrate()
@@ -404,6 +513,177 @@ def test_claim_operations_remain_thread_affine() -> None:
             future = executor.submit(claim.renew)
             with pytest.raises(RuntimeError, match="owning thread"):
                 future.result()
+            future = executor.submit(claim.transition, "paused")
+            with pytest.raises(RuntimeError, match="owning thread"):
+                future.result()
         claim.transition("paused")
+    finally:
+        database.close()
+
+
+def test_failed_fresh_claim_does_not_mutate_game_or_cursor_state(
+    tmp_path: Path,
+) -> None:
+    database = Database(":memory:")
+    database.migrate()
+    repository = ImportRepository(database)
+    record = _record("one", 1, _pgn("Alice"))
+    try:
+        run_id = _stage(
+            database,
+            repository,
+            tmp_path,
+            [record],
+            chunk_size=1,
+        )
+        chunk = repository.list_lichess_chunks(run_id)[0]
+        blocker = repository.claim_lichess_chunk(chunk.job.id)
+        assert blocker is not None
+        before = repository.get_lichess_chunk(chunk.job.id)
+        assert before is not None
+        before_checkpoint = before.job.checkpoint
+
+        with pytest.raises(
+            worker.LichessImportWorkerError,
+            match="already owned or not claimable",
+        ):
+            worker.import_lichess_run(repository, tmp_path, run_id)
+
+        after = repository.get_lichess_chunk(chunk.job.id)
+        assert after is not None
+        assert after.status == "staged"
+        assert after.cursor == 0
+        assert after.job.checkpoint == before_checkpoint
+        assert database.connection.execute(
+            "SELECT COUNT(*) FROM games"
+        ).fetchone()[0] == 0
+        assert database.connection.execute(
+            "SELECT COUNT(*) FROM imported_games"
+        ).fetchone()[0] == 0
+        assert database.connection.execute(
+            "SELECT COUNT(*) FROM imported_positions"
+        ).fetchone()[0] == 0
+        assert database.connection.execute(
+            "SELECT COUNT(*) FROM explorer_positions"
+        ).fetchone()[0] == 0
+        layout = staging.staging_layout(tmp_path, run_id, 1)
+        assert layout.payload_path.exists()
+        assert layout.manifest_path.exists()
+    finally:
+        if blocker is not None and not blocker._released:
+            blocker.release()
+        database.close()
+
+
+def test_worker_claims_multiple_chunks_sequentially_and_resumes_between_chunks(
+    tmp_path: Path,
+) -> None:
+    database = Database(":memory:")
+    database.migrate()
+    repository = ImportRepository(database)
+    records = [
+        _record("one", 1, _pgn("Alice")),
+        _record("two", 2, _pgn("Carol", moves=("d2d4", "d7d5"))),
+    ]
+    try:
+        run_id = _stage(
+            database,
+            repository,
+            tmp_path,
+            records,
+            chunk_size=1,
+        )
+        original_claim = repository.claim_lichess_chunk
+        worker_claims = []
+
+        def fail_second_worker_claim(job_id: int, **kwargs):
+            if worker_claims:
+                assert worker_claims[-1]._released
+            if len(worker_claims) == 1:
+                return None
+            claim = original_claim(job_id, **kwargs)
+            if claim is not None:
+                worker_claims.append(claim)
+            return claim
+
+        repository.claim_lichess_chunk = fail_second_worker_claim
+        with pytest.raises(
+            worker.LichessImportWorkerError,
+            match="already owned or not claimable",
+        ):
+            worker.import_lichess_run(repository, tmp_path, run_id)
+
+        interrupted = repository.list_lichess_chunks(run_id)
+        assert [chunk.status for chunk in interrupted] == ["completed", "paused"]
+        assert [chunk.cursor for chunk in interrupted] == [1, 0]
+        assert database.connection.execute(
+            "SELECT COUNT(*) FROM imported_games"
+        ).fetchone()[0] == 1
+
+        repository.claim_lichess_chunk = original_claim
+        resumed = worker.import_lichess_run(repository, tmp_path, run_id)
+        assert resumed.completed_run
+        assert [chunk.status for chunk in resumed.chunks] == ["completed", "completed"]
+        assert [chunk.cursor for chunk in resumed.chunks] == [1, 1]
+        assert database.connection.execute(
+            "SELECT COUNT(*) FROM imported_games"
+        ).fetchone()[0] == 2
+    finally:
+        database.close()
+
+
+def test_fresh_claim_is_renewed_during_long_sequential_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = Database(":memory:")
+    database.migrate()
+    repository = ImportRepository(database)
+    clock = {"now": 1_700_000_000.0}
+    monkeypatch.setattr(repository_module.time, "time", lambda: clock["now"])
+    records = [
+        _record("one", 1, _pgn("Alice")),
+        _record("two", 2, _pgn("Carol", moves=("d2d4", "d7d5"))),
+        _record("three", 3, _pgn("Eve", moves=("g1f3", "b8c6"))),
+    ]
+    try:
+        run_id = _stage(
+            database,
+            repository,
+            tmp_path,
+            records,
+            chunk_size=3,
+        )
+        real_iterator = worker.iter_staging_records
+
+        def slow_iterator(layout):
+            for record in real_iterator(layout):
+                clock["now"] += 9
+                yield record
+
+        real_renew = repository_module.ImportRepository._renew_lichess_chunk_claim
+        renewal_times: list[float] = []
+
+        def track_renew(repository, claim, *, lease_seconds):
+            result = real_renew(repository, claim, lease_seconds=lease_seconds)
+            renewal_times.append(clock["now"])
+            return result
+
+        monkeypatch.setattr(worker, "iter_staging_records", slow_iterator)
+        monkeypatch.setattr(
+            repository_module.ImportRepository,
+            "_renew_lichess_chunk_claim",
+            track_renew,
+        )
+        result = worker.import_lichess_run(
+            repository,
+            tmp_path,
+            run_id,
+            lease_seconds=10,
+        )
+
+        assert result.chunks[0].status == "completed"
+        assert result.chunks[0].cursor == 3
+        assert len(renewal_times) >= 6
+        assert renewal_times == sorted(renewal_times)
     finally:
         database.close()

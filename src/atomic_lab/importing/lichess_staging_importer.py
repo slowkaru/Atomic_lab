@@ -51,6 +51,7 @@ from atomic_lab.storage.repositories import (
 
 _UNSET = object()
 DEFAULT_CHECKPOINT_BATCH_SIZE = 100
+LICHESS_STAGING_CLAIM_LEASE_SECONDS = 300
 
 
 class LichessStagingImportError(RuntimeError):
@@ -194,7 +195,10 @@ def _claim_chunk(
     repository: ImportRepository,
     chunk: LichessChunkRecord,
 ) -> LichessChunkClaim:
-    claim = repository.claim_lichess_chunk(chunk.job.id)
+    claim = repository.claim_lichess_chunk(
+        chunk.job.id,
+        lease_seconds=LICHESS_STAGING_CLAIM_LEASE_SECONDS,
+    )
     if claim is None:
         raise LichessStagingImportError(
             f"Lichess chunk {chunk.sequence} is already owned or not claimable"
@@ -540,6 +544,7 @@ def _finalize_closed_chunks(
     staging_root: str | os.PathLike[str],
     run_id: str,
     claims_by_sequence: dict[int, LichessChunkClaim],
+    active_claims: list[LichessChunkClaim] | None = None,
 ) -> None:
     for chunk in repository.list_lichess_chunks(run_id):
         if not chunk.input_closed or chunk.status == "completed":
@@ -549,7 +554,25 @@ def _finalize_closed_chunks(
             raise LichessStagingImportError(
                 f"Closed Lichess chunk {chunk.sequence} has no active claim"
             )
-        claim.renew(lease_seconds=300)
+        try:
+            claim.renew(
+                lease_seconds=LICHESS_STAGING_CLAIM_LEASE_SECONDS
+            )
+        except ValueError as exc:
+            if "stale, expired" not in str(exc):
+                raise
+            claim._release_lock()
+            replacement = _claim_chunk(repository, chunk)
+            claims_by_sequence[chunk.sequence] = replacement
+            if active_claims is not None:
+                for index, active_claim in enumerate(active_claims):
+                    if active_claim is claim:
+                        active_claims[index] = replacement
+                        break
+            claim = replacement
+            claim.renew(
+                lease_seconds=LICHESS_STAGING_CLAIM_LEASE_SECONDS
+            )
         finalized = _recover_finalization(
             repository,
             claim,
@@ -690,7 +713,12 @@ def _failure_cleanup(
             if not preserve_staged:
                 claim._release_lock()
             continue
-        claim.transition(status, error=error)
+        try:
+            claim.transition(status, error=error)
+        except ValueError as exc:
+            if "stale, expired" not in str(exc):
+                raise
+            claim._release_lock()
 
 
 def _stage_lichess_run_locked(
@@ -828,6 +856,28 @@ def _stage_lichess_run_locked(
         replayed_count = 0
         expected_by_sequence = {chunk.sequence: chunk for chunk in chunks}
 
+        def renew_active_claims() -> None:
+            for sequence, claim in list(claims_by_sequence.items()):
+                try:
+                    claim.renew(
+                        lease_seconds=LICHESS_STAGING_CLAIM_LEASE_SECONDS
+                    )
+                except ValueError as exc:
+                    if "stale, expired" not in str(exc):
+                        raise
+                    chunk = repository.get_lichess_chunk(claim.job_id)
+                    if chunk is None:
+                        raise LichessStagingImportError(
+                            f"Lichess chunk {sequence} disappeared while renewing its claim"
+                        ) from exc
+                    claim._release_lock()
+                    replacement = _claim_chunk(repository, chunk)
+                    claims_by_sequence[sequence] = replacement
+                    for index, active_claim in enumerate(claims):
+                        if active_claim is claim:
+                            claims[index] = replacement
+                            break
+
         source_iterator = client.iter_user_games(
             identity["account"],
             since=identity["since"],
@@ -839,6 +889,13 @@ def _stage_lichess_run_locked(
         def persist_batch(state: _AppendState) -> None:
             if state.pending_records == 0:
                 return
+            renew_active_claims()
+            active_claim = claims_by_sequence.get(state.chunk.sequence)
+            if active_claim is None:
+                raise LichessStagingImportError(
+                    f"Chunk {state.chunk.sequence} lost its active claim"
+                )
+            state.claim = active_claim
             durable_checkpoint = state.writer.flush_checkpoint()
             updated = state.claim.record_progress(
                 discovered=state.pending_records,
@@ -960,6 +1017,7 @@ def _stage_lichess_run_locked(
                 writer=next_writer,
             )
 
+        replay_since_renew = 0
         for game in source_iterator:
             if cancel_event is not None and cancel_event.is_set():
                 break
@@ -989,6 +1047,10 @@ def _stage_lichess_run_locked(
                         f"{local_sequence} in chunk {chunk_sequence}"
                     )
                 replayed_count += 1
+                replay_since_renew += 1
+                if replay_since_renew >= 1000:
+                    renew_active_claims()
+                    replay_since_renew = 0
                 chunk = expected_by_sequence[chunk_sequence]
                 if (
                     local_sequence == _chunk_limit(chunk)
@@ -1052,6 +1114,7 @@ def _stage_lichess_run_locked(
                 staging_root,
                 run.run_id,
                 claims_by_sequence,
+                claims,
             )
             if not was_complete:
                 repository.record_lichess_stream_termination(
@@ -1097,6 +1160,7 @@ def _stage_lichess_run_locked(
                 staging_root,
                 run.run_id,
                 claims_by_sequence,
+                claims,
             )
             repository.record_lichess_stream_termination(
                 run.run_id,

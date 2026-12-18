@@ -182,41 +182,30 @@ def _import_chunk(
     *,
     cancel_event: Event | None,
     lease_seconds: float,
-    active_claim: LichessChunkClaim | None = None,
 ) -> tuple[bool, int]:
-    if active_claim is None:
-        claim = repository.claim_lichess_chunk(
-            chunk.job.id,
-            lease_seconds=lease_seconds,
+    claim = repository.claim_lichess_chunk(
+        chunk.job.id,
+        lease_seconds=lease_seconds,
+    )
+    if claim is None:
+        raise LichessImportWorkerError(
+            f"Lichess chunk {chunk.sequence} is already owned or not claimable"
         )
-        if claim is None:
-            raise LichessImportWorkerError(
-                f"Lichess chunk {chunk.sequence} is already owned or not claimable"
-            )
-    else:
-        try:
-            active_claim._assert_thread()
-        except RuntimeError as exc:
-            raise LichessImportWorkerError(
-                f"Lichess chunk {chunk.sequence} claim is not owned by this worker"
-            ) from exc
-        if (
-            active_claim.repository is not repository
-            or active_claim.job_id != chunk.job.id
-        ):
-            raise LichessImportWorkerError(
-                f"Lichess chunk {chunk.sequence} has a mismatched active claim"
-            )
-        claim = active_claim
 
     records_processed = 0
     try:
-        if active_claim is not None:
-            claim.renew(lease_seconds=lease_seconds)
+        claim.renew(lease_seconds=lease_seconds)
         claimed_chunk = repository.get_lichess_chunk(chunk.job.id)
         if claimed_chunk is None:
             raise LichessImportWorkerError(
                 f"Lichess chunk {chunk.sequence} disappeared after claim"
+            )
+        if (
+            claimed_chunk.status != claim.status
+            or claim.status not in {"staged", "importing"}
+        ):
+            raise LichessImportWorkerError(
+                f"Lichess chunk {chunk.sequence} is not staged or resumably importing"
             )
         _verify_finalized_chunk(claimed_chunk, staging_root)
         _validate_chunk_accounting(claimed_chunk)
@@ -328,7 +317,6 @@ def _import_lichess_run_locked(
     *,
     cancel_event: Event | None = None,
     lease_seconds: float = 300,
-    active_claims: tuple[LichessChunkClaim, ...] = (),
 ) -> LichessImportWorkerResult:
     """Import verified finalized chunks sequentially without downloading games."""
     if lease_seconds <= 0:
@@ -352,20 +340,6 @@ def _import_lichess_run_locked(
         raise LichessImportWorkerError(
             f"Lichess run {run.run_id} has missing or non-sequential chunks"
         )
-    claims_by_job_id: dict[int, LichessChunkClaim] = {}
-    for claim in active_claims:
-        try:
-            claim._assert_thread()
-        except RuntimeError as exc:
-            raise LichessImportWorkerError(
-                "Active Lichess chunk claim is not owned by this worker"
-            ) from exc
-        if claim.repository is not repository or claim.job_id in claims_by_job_id:
-            raise LichessImportWorkerError(
-                "Active Lichess chunk claims are duplicated or belong to another repository"
-            )
-        claims_by_job_id[claim.job_id] = claim
-
     eligible_statuses = {
         "staged",
         "importing",
@@ -408,7 +382,6 @@ def _import_lichess_run_locked(
             staging_root,
             cancel_event=cancel_event,
             lease_seconds=lease_seconds,
-            active_claim=claims_by_job_id.get(chunk.job.id),
         )
         records_processed += processed
         if was_cancelled:
@@ -416,11 +389,20 @@ def _import_lichess_run_locked(
             break
 
     current_chunks = repository.list_lichess_chunks(run.run_id)
-    if (
-        not cancelled
-        and run.stream_complete
+    naturally_exhausted = (
+        run.stream_complete
         and run.stream_termination == "stream_exhausted"
         and run.total_games is not None
+    )
+    fully_imported_user_cap = (
+        not run.stream_complete
+        and run.stream_termination == "user_maximum_reached"
+        and run.total_games is None
+        and run.observed_source_records is not None
+    )
+    if (
+        not cancelled
+        and (naturally_exhausted or fully_imported_user_cap)
         and all(chunk.status == "completed" for chunk in current_chunks)
     ):
         run = repository.finish_lichess_run(run.run_id)
@@ -443,14 +425,9 @@ def import_lichess_run(
     *,
     cancel_event: Event | None = None,
     lease_seconds: float = 300,
-    active_claims: tuple[LichessChunkClaim, ...] = (),
     importer_lock_timeout: float = 0.0,
 ) -> LichessImportWorkerResult:
-    """Import verified chunks under importer ownership.
-
-    Supplied active claims are consumed on this thread; the caller must release
-    any unused claims before stopping this execution context.
-    """
+    """Import verified chunks under importer ownership using fresh claims."""
     lock = lichess_importer_lock(repository.database)
     with lock.hold(importer_lock_timeout):
         return _import_lichess_run_locked(
@@ -459,5 +436,4 @@ def import_lichess_run(
             run_id,
             cancel_event=cancel_event,
             lease_seconds=lease_seconds,
-            active_claims=active_claims,
         )
